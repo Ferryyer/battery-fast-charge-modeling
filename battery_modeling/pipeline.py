@@ -1,0 +1,856 @@
+"""End-to-end Q1-Q4 battery fast-charge modeling pipeline.
+
+The pipeline consumes two canonical tables:
+
+* ``cycle_train``: one row per battery/cycle, including SOH and optional IR,
+  Tavg, and chargetime.
+* ``battery_summary``: one row per battery, including policy, batch, C1/Q1/C2
+  and an optional ``is_test`` flag.
+
+The implementation deliberately keeps the numerical core dependency-light so
+that every result can be rerun without pandas, scikit-learn, or statsmodels.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import json
+import math
+from pathlib import Path
+from typing import Any, Iterable
+
+import numpy as np
+from scipy import stats
+from scipy.optimize import minimize
+from scipy.spatial import ConvexHull
+
+from .io import canonicalise_row, read_table, to_bool, to_float, write_csv
+from .models import CurveFit, elastic_net_coordinate_descent, fit_all_curves, ridge_fit, standardise
+
+
+@dataclass
+class PipelineConfig:
+    threshold: float = 0.8
+    validation_cut: int = 150
+    validation_end: int = 200
+    prediction_windows: tuple[int, ...] = (50, 100, 125, 150)
+    q1_grid: tuple[float, ...] = (19, 31, 36, 54, 67, 80)
+    c1_bounds: tuple[float, float] = (3.6, 5.6)
+    c2_bounds: tuple[float, float] = (3.6, 5.9)
+    grid_size: int = 21
+    permutation_count: int = 1000
+    random_seed: int = 20260904
+    spread_warning: float = 0.20
+
+
+@dataclass
+class BatteryRecord:
+    battery_id: str
+    rows: list[dict[str, Any]]
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+def _sort_key(row: dict[str, Any]) -> float:
+    value = to_float(row.get("cycle"))
+    return value if np.isfinite(value) else float("inf")
+
+
+def _num(row: dict[str, Any], key: str) -> float:
+    return to_float(row.get(key))
+
+
+def _median_or_nan(values: Iterable[float]) -> float:
+    values = np.asarray([x for x in values if np.isfinite(x)], dtype=float)
+    return float(np.median(values)) if len(values) else float("nan")
+
+
+def _linear_slope(x: np.ndarray, y: np.ndarray) -> float:
+    valid = np.isfinite(x) & np.isfinite(y)
+    if np.sum(valid) < 2:
+        return float("nan")
+    return float(np.polyfit(x[valid], y[valid], 1)[0])
+
+
+def _r2(y: np.ndarray, pred: np.ndarray) -> float:
+    ss_res = float(np.sum((y - pred) ** 2))
+    ss_tot = float(np.sum((y - np.mean(y)) ** 2))
+    return float(1.0 - ss_res / ss_tot) if ss_tot > 1e-14 else float("nan")
+
+
+def _json_safe(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    if isinstance(value, (np.integer, int)):
+        return int(value)
+    if isinstance(value, (np.floating, float)):
+        return float(value) if np.isfinite(value) else None
+    return value
+
+
+class BatteryPipeline:
+    def __init__(self, config: PipelineConfig | None = None):
+        self.config = config or PipelineConfig()
+        self.rng = np.random.default_rng(self.config.random_seed)
+        self.cycles: list[dict[str, Any]] = []
+        self.summary: list[dict[str, Any]] = []
+        self.records: dict[str, BatteryRecord] = {}
+        self.metrics: list[dict[str, Any]] = []
+        self.curve_fits: dict[str, dict[str, CurveFit]] = {}
+        self.q1: dict[str, Any] = {}
+        self.q2: dict[str, Any] = {}
+        self.q3: dict[str, Any] = {}
+        self.q4: dict[str, Any] = {}
+
+    def load(self, cycle_train: str | Path | list[dict[str, Any]],
+             battery_summary: str | Path | list[dict[str, Any]] | None = None) -> "BatteryPipeline":
+        self.cycles = (read_table(cycle_train) if isinstance(cycle_train, (str, Path))
+                       else [canonicalise_row(dict(r)) for r in cycle_train])
+        self.summary = (read_table(battery_summary) if isinstance(battery_summary, (str, Path))
+                        else [canonicalise_row(dict(r)) for r in battery_summary]) if battery_summary is not None else []
+        self._merge_metadata()
+        self._preprocess()
+        self._validate_input()
+        return self
+
+    def _validate_input(self) -> None:
+        if not self.records:
+            raise ValueError("cycle_train contains no rows with battery_id and numeric cycle")
+        duplicates = []
+        no_soh = []
+        leaking_test = []
+        for battery_id, record in self.records.items():
+            cycles = [int(_num(row, "cycle")) for row in record.rows]
+            if len(cycles) != len(set(cycles)):
+                duplicates.append(battery_id)
+            valid_soh = sum(np.isfinite(_num(row, "soh")) or np.isfinite(_num(row, "soh_smooth"))
+                            for row in record.rows)
+            if valid_soh < 3:
+                no_soh.append(battery_id)
+            explicit_test = [row.get("is_test") for row in record.rows if row.get("is_test") not in (None, "")]
+            if explicit_test and to_bool(explicit_test[0]) and max(cycles) > self.config.validation_cut:
+                leaking_test.append(battery_id)
+        if duplicates:
+            raise ValueError(f"duplicate cycle numbers found for batteries: {', '.join(duplicates[:8])}")
+        if no_soh:
+            raise ValueError(f"fewer than three finite SOH observations for batteries: {', '.join(no_soh[:8])}")
+        if leaking_test:
+            raise ValueError(
+                f"test batteries contain cycles beyond validation_cut={self.config.validation_cut}: "
+                f"{', '.join(leaking_test[:8])}; refusing a leakage-prone fit"
+            )
+
+    def _merge_metadata(self) -> None:
+        summary_by_id = {str(row.get("battery_id")): row for row in self.summary
+                         if row.get("battery_id") not in (None, "")}
+        for row in self.cycles:
+            bid = str(row.get("battery_id", ""))
+            metadata = summary_by_id.get(bid, {})
+            for key, value in metadata.items():
+                if key not in row or row.get(key) in (None, ""):
+                    row[key] = value
+        if not self.summary:
+            inferred: dict[str, dict[str, Any]] = {}
+            for row in self.cycles:
+                bid = str(row.get("battery_id", ""))
+                inferred.setdefault(bid, {"battery_id": bid})
+                for key in ("policy", "batch", "c1", "q1", "c2", "is_test"):
+                    if row.get(key) not in (None, ""):
+                        inferred[bid][key] = row[key]
+            self.summary = list(inferred.values())
+
+    def _preprocess(self) -> None:
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for row in self.cycles:
+            bid = str(row.get("battery_id", ""))
+            if not bid:
+                continue
+            row["battery_id"] = bid
+            row["cycle"] = _num(row, "cycle")
+            if not np.isfinite(row["cycle"]):
+                continue
+            row["soh"] = _num(row, "soh")
+            row["soh_smooth"] = _num(row, "soh_smooth")
+            row["ir"] = _num(row, "ir")
+            row["tavg"] = _num(row, "tavg")
+            row["chargetime"] = _num(row, "chargetime")
+            if row["ir"] == 0:
+                row["ir"] = float("nan")
+                row["ir_zero_to_nan"] = True
+            else:
+                row["ir_zero_to_nan"] = False
+            row["soh_gt1_flag"] = bool(np.isfinite(row["soh"]) and row["soh"] > 1.0)
+            row["soh_smooth_gt1_flag"] = bool(np.isfinite(row["soh_smooth"]) and row["soh_smooth"] > 1.0)
+            grouped.setdefault(bid, []).append(row)
+        for bid, rows in grouped.items():
+            rows.sort(key=_sort_key)
+            # Officially remove battery 1 cycle 12, but retain it as an
+            # interpolated row so cycle alignment remains reproducible.
+            if bid in {"1", "battery1", "电池1"}:
+                for index, row in enumerate(rows):
+                    if int(row["cycle"]) == 12:
+                        neighbours = []
+                        if index > 0:
+                            neighbours.append(rows[index - 1])
+                        if index + 1 < len(rows):
+                            neighbours.append(rows[index + 1])
+                        for key in ("soh", "soh_smooth"):
+                            values = [to_float(x.get(key)) for x in neighbours if np.isfinite(to_float(x.get(key)))]
+                            if len(values) >= 2:
+                                row[key] = float(np.mean(values))
+                        row["official_cycle_12_interpolated"] = True
+                        break
+            self.records[bid] = BatteryRecord(bid, rows)
+        self.cycles = [row for record in self.records.values() for row in record.rows]
+
+    def _soh_column(self, rows: list[dict[str, Any]]) -> str:
+        raw = np.array([_num(row, "soh") for row in rows])
+        smooth = np.array([_num(row, "soh_smooth") for row in rows])
+        valid_smooth = np.isfinite(smooth)
+        if np.sum(valid_smooth) < 3:
+            return "soh"
+        smooth_diff = np.diff(smooth[valid_smooth])
+        violation = float(np.mean(smooth_diff > 1e-6)) if len(smooth_diff) else 1.0
+        deviation = float(np.nanmean(np.abs(smooth[valid_smooth] - raw[valid_smooth])))
+        # The scheme declares smooth SOH as the main口径 only after checking
+        # monotonicity and closeness; raw SOH remains a robustness column.
+        return "soh_smooth" if violation <= 0.15 and deviation <= 0.03 else "soh"
+
+    def build_metrics(self) -> list[dict[str, Any]]:
+        self.metrics = []
+        self.curve_fits = {}
+        metadata = {str(row.get("battery_id")): row for row in self.summary}
+        for bid, record in sorted(self.records.items()):
+            rows = record.rows
+            column = self._soh_column(rows)
+            x = np.array([_num(row, "cycle") for row in rows], dtype=float)
+            y = np.array([_num(row, column) for row in rows], dtype=float)
+            valid = np.isfinite(x) & np.isfinite(y)
+            fits = fit_all_curves(x[valid], y[valid])
+            self.curve_fits[bid] = fits
+            meta = metadata.get(bid, {})
+            if not meta:
+                meta = next((row for row in rows if row.get("battery_id") == bid), {})
+            eol_values = {f"eol_{name}": fit.eol for name, fit in fits.items()}
+            finite_eols = np.array([v for v in eol_values.values() if np.isfinite(v)], dtype=float)
+            eol_median = float(np.median(finite_eols)) if len(finite_eols) else float("nan")
+            eol_spread = float((np.max(finite_eols) - np.min(finite_eols)) / eol_median) if len(finite_eols) and eol_median > 0 else float("nan")
+            first_n = valid & (x <= self.config.validation_cut)
+            first_x, first_y = x[first_n], y[first_n]
+            late = valid & (x >= self.config.validation_cut - 20)
+            end_cycle = float(np.max(x[valid])) if np.any(valid) else float("nan")
+            explicit_test = meta.get("is_test")
+            is_test = (to_bool(explicit_test) if explicit_test not in (None, "")
+                       else end_cycle <= self.config.validation_cut)
+            row = {
+                "battery_id": bid,
+                "policy": meta.get("policy", "unknown"),
+                "batch": meta.get("batch", "unknown"),
+                "c1": _num(meta, "c1"), "q1": _num(meta, "q1"), "c2": _num(meta, "c2"),
+                "is_test": is_test,
+                "soh_column_main": column,
+                "n_cycles": int(np.sum(valid)),
+                "end_cycle": end_cycle,
+                "end_soh": float(y[np.flatnonzero(valid)[-1]]) if np.any(valid) else float("nan"),
+                "slope_first150": _linear_slope(first_x, first_y),
+                "slope_last20": _linear_slope(x[late], y[late]),
+                "mean_tavg": _median_or_nan(_num(r, "tavg") for r in rows),
+                "mean_ir": _median_or_nan(_num(r, "ir") for r in rows),
+                "mean_chargetime": _median_or_nan(_num(r, "chargetime") for r in rows),
+                "soh_gt1_count": int(sum(bool(r.get("soh_gt1_flag")) for r in rows)),
+                "smooth_monotonic_violation": self._monotonic_violation(rows, "soh_smooth"),
+                "raw_smooth_mae": self._raw_smooth_mae(rows),
+                "eol_median": eol_median,
+                "eol_spread": eol_spread,
+            }
+            row.update(eol_values)
+            self.metrics.append(row)
+        return self.metrics
+
+    @staticmethod
+    def _monotonic_violation(rows: list[dict[str, Any]], column: str) -> float:
+        y = np.array([_num(r, column) for r in rows], dtype=float)
+        y = y[np.isfinite(y)]
+        return float(np.mean(np.diff(y) > 1e-6)) if len(y) > 1 else float("nan")
+
+    @staticmethod
+    def _raw_smooth_mae(rows: list[dict[str, Any]]) -> float:
+        raw = np.array([_num(r, "soh") for r in rows])
+        smooth = np.array([_num(r, "soh_smooth") for r in rows])
+        valid = np.isfinite(raw) & np.isfinite(smooth)
+        return float(np.mean(np.abs(raw[valid] - smooth[valid]))) if np.any(valid) else float("nan")
+
+    def run_q1(self) -> dict[str, Any]:
+        if not self.metrics:
+            self.build_metrics()
+        by_policy: dict[str, list[dict[str, Any]]] = {}
+        for row in self.metrics:
+            by_policy.setdefault(str(row["policy"]), []).append(row)
+        groups = []
+        for policy, rows in sorted(by_policy.items()):
+            eol = np.array([to_float(r.get("eol_median")) for r in rows])
+            end_soh = np.array([to_float(r.get("end_soh")) for r in rows])
+            slope = np.array([to_float(r.get("slope_first150")) for r in rows])
+            groups.append({
+                "policy": policy, "n": len(rows),
+                "eol_mean": float(np.nanmean(eol)) if np.any(np.isfinite(eol)) else float("nan"),
+                "eol_median": _median_or_nan(eol),
+                "eol_min": float(np.nanmin(eol)) if np.any(np.isfinite(eol)) else float("nan"),
+                "eol_max": float(np.nanmax(eol)) if np.any(np.isfinite(eol)) else float("nan"),
+                "end_soh_mean": _median_or_nan(end_soh), "slope_first150_mean": _median_or_nan(slope),
+                "eol_spread_warning": bool(np.any([to_float(r.get("eol_spread")) > self.config.spread_warning for r in rows])),
+                "representative_battery": str(rows[int(np.nanargmin(np.abs(eol - np.nanmedian(eol))))]["battery_id"]) if np.any(np.isfinite(eol)) else "",
+            })
+        self.q1 = {"battery_metrics": self.metrics, "policy_summary": groups,
+                   "weibull": self._weibull_per_policy(by_policy)}
+        return self.q1
+
+    @staticmethod
+    def _weibull_per_policy(by_policy: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
+        """Fit policy-level Weibull distributions while flagging small groups."""
+        output = []
+        for policy, rows in sorted(by_policy.items()):
+            eol = np.array([to_float(row.get("eol_median")) for row in rows])
+            eol = eol[np.isfinite(eol) & (eol > 0)]
+            record = {"policy": policy, "n": int(len(eol)), "small_n": bool(len(eol) < 4)}
+            if len(eol) >= 3:
+                try:
+                    shape, _, scale = stats.weibull_min.fit(eol, floc=0)
+                    record.update({
+                        "weibull_shape": float(shape),
+                        "weibull_scale": float(scale),
+                        "weibull_median": float(scale * math.log(2) ** (1.0 / shape)),
+                        "weibull_mean": float(scale * math.gamma(1.0 + 1.0 / shape)),
+                    })
+                except (ValueError, FloatingPointError):
+                    pass
+            output.append(record)
+        return output
+
+    def _q2_design(self, rows: list[dict[str, Any]]) -> tuple[np.ndarray, list[str]]:
+        c1 = np.array([_num(r, "c1") for r in rows])
+        q1 = np.array([_num(r, "q1") for r in rows])
+        c2 = np.array([_num(r, "c2") for r in rows])
+        tavg = np.array([_num(r, "mean_tavg") for r in rows])
+        q = np.where(q1 > 1, q1 / 100.0, q1)
+        c1_eff = np.where(np.isfinite(c1), c1, c2)
+        c2_eff = np.where(np.isfinite(c2), c2, c1)
+        cavg = 0.8 / np.maximum(q / np.maximum(c1_eff, 1e-8) + (0.8 - q) / np.maximum(c2_eff, 1e-8), 1e-8)
+        # high_SOC_share=(0.8-Q1)/0.8 is exactly collinear with Q1 and is omitted.
+        X = np.column_stack([c1_eff, q, c2_eff, cavg,
+                             np.nan_to_num(tavg, nan=np.nanmedian(tavg) if np.any(np.isfinite(tavg)) else 0.0)])
+        return X, ["C1", "Q1_fraction", "C2", "C_avg", "Tavg"]
+
+    @staticmethod
+    def _random_intercept_lme(X: np.ndarray, y: np.ndarray, groups: np.ndarray) -> dict[str, Any]:
+        """Fit ``y = X beta + batch_random_intercept + error`` by profiled ML."""
+        levels = list(dict.fromkeys(map(str, groups)))
+        design = np.asarray(X, dtype=float)
+        if len(levels) < 2:
+            beta, *_ = np.linalg.lstsq(design, y, rcond=None)
+            residual = y - design @ beta
+            sigma2 = float(np.sum(residual**2) / max(len(y) - design.shape[1], 1))
+            covariance = sigma2 * np.linalg.pinv(design.T @ design)
+            return {"beta": beta, "covariance": covariance, "residual": residual,
+                    "sigma_e": math.sqrt(max(sigma2, 0.0)), "sigma_batch": 0.0,
+                    "converged": True, "method": "OLS fallback: one batch"}
+        Z = np.column_stack([(groups.astype(str) == level).astype(float) for level in levels])
+
+        def profile(log_scales: np.ndarray, return_fit: bool = False) -> Any:
+            if np.any(~np.isfinite(log_scales)) or np.any(np.abs(log_scales) > 12):
+                return (1e100 if not return_fit else (np.zeros(design.shape[1]), np.eye(design.shape[1]),
+                                                       np.zeros_like(y), 1.0, 1.0))
+            sigma_e2, sigma_b2 = np.exp(2 * log_scales[0]), np.exp(2 * log_scales[1])
+            # Woodbury inverse avoids pinv(V) warnings when the two-batch
+            # covariance has repeated rows and a variance is near zero.
+            ratio = sigma_b2 / max(sigma_e2, 1e-300)
+            middle = np.linalg.inv(np.eye(len(levels)) + ratio * (Z.T @ Z))
+            with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+                Vinv = np.eye(len(y)) / sigma_e2 - (sigma_b2 / max(sigma_e2**2, 1e-300)) * Z @ middle @ Z.T
+            with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+                normal = design.T @ Vinv @ design
+                ridge = max(float(np.trace(normal)) * 1e-10 / max(design.shape[1], 1), 1e-16)
+                normal_reg = normal + ridge * np.eye(design.shape[1])
+                covariance = np.linalg.inv(normal_reg)
+                beta = covariance @ design.T @ Vinv @ y
+                residual = y - design @ beta
+                group_sizes = np.sum(Z, axis=0)
+                logdet = (len(y) - len(levels)) * math.log(sigma_e2) + float(np.sum(np.log(sigma_e2 + sigma_b2 * group_sizes)))
+                objective = 0.5 * (logdet + residual @ Vinv @ residual + len(y) * math.log(2 * math.pi))
+            if return_fit:
+                return beta, covariance, residual, math.sqrt(sigma_e2), math.sqrt(sigma_b2)
+            return float(objective) if np.isfinite(objective) else 1e100
+
+        scale = max(float(np.std(y)), 1e-4)
+        result = minimize(profile, np.log([scale, scale]), method="L-BFGS-B", bounds=[(-2, 12), (-2, 12)],
+                          options={"maxiter": 500, "ftol": 1e-12, "gtol": 1e-8})
+        beta, covariance, residual, sigma_e, sigma_b = profile(result.x, return_fit=True)
+        return {"beta": beta, "covariance": covariance, "residual": residual,
+                "sigma_e": sigma_e, "sigma_batch": sigma_b, "converged": bool(result.success),
+                "method": "random-intercept ML/GLS", "optimizer_message": str(result.message)}
+
+    def run_q2(self) -> dict[str, Any]:
+        if not self.metrics:
+            self.build_metrics()
+        finite_eol_rows = [r for r in self.metrics if np.isfinite(to_float(r.get("eol_median")))]
+        rows = [r for r in finite_eol_rows
+                if self._normalise_strategy(r.get("c1"), r.get("q1"), r.get("c2")) is not None]
+        if len(rows) < 4:
+            self.q2 = {"status": "insufficient_strategy_covariates", "effects": [], "vif": [],
+                       "n": len(rows), "n_excluded_missing_strategy": len(finite_eol_rows) - len(rows)}
+            return self.q2
+        X, names = self._q2_design(rows)
+        y = np.array([to_float(r["eol_median"]) for r in rows])
+        Xs, mean, scale = standardise(X)
+        vif = []
+        for j, name in enumerate(names):
+            target = Xs[:, j]
+            others = np.delete(Xs, j, axis=1)
+            design = np.column_stack([np.ones(len(rows)), others])
+            beta, *_ = np.linalg.lstsq(design, target, rcond=None)
+            r2 = _r2(target, design @ beta)
+            vif.append({"feature": name, "vif": float(1.0 / max(1.0 - r2, 1e-8))})
+        batches = np.array([str(r.get("batch", "unknown")) for r in rows])
+        unique_batches = list(dict.fromkeys(batches))
+        X_lme = np.column_stack([np.ones(len(rows)), Xs])
+        lme_fit = self._random_intercept_lme(X_lme, y, batches)
+        beta, cov, residual = lme_fit["beta"], lme_fit["covariance"], lme_fit["residual"]
+        pred = y - residual
+        sigma = float(lme_fit["sigma_e"])
+        se = np.sqrt(np.maximum(np.diag(cov), 0.0))
+        effects = []
+        p_values = []
+        for j, name in enumerate(names, start=1):
+            z = float(beta[j] / se[j]) if se[j] > 0 else float("nan")
+            p = float(2 * stats.norm.sf(abs(z))) if np.isfinite(z) else float("nan")
+            p_values.append(p)
+            effects.append({"feature": name, "coefficient_per_1sd": float(beta[j]),
+                            "se": float(se[j]), "z": z, "p_value": p,
+                            "ci_low": float(beta[j] - 1.96 * se[j]), "ci_high": float(beta[j] + 1.96 * se[j])})
+        order = np.argsort(np.nan_to_num(p_values, nan=1.0))
+        qvals = np.full(len(p_values), np.nan)
+        running = 1.0
+        m = len(p_values)
+        for rank, index in reversed(list(enumerate(order, start=1))):
+            p = p_values[index]
+            running = min(running, p * m / rank) if np.isfinite(p) else running
+            qvals[index] = running
+        for row, qval in zip(effects, qvals):
+            row["bh_fdr_q"] = float(qval)
+        group_test = self._permutation_group_test(rows, y)
+        elastic = elastic_net_coordinate_descent(Xs, y, alpha=0.05, l1_ratio=0.5)
+        self.q2 = {"status": "ok", "n": len(rows), "feature_names": names,
+                   "n_excluded_missing_strategy": len(finite_eol_rows) - len(rows),
+                   "vif": vif, "effects": effects, "elastic_net_std_coefficients": dict(zip(names, map(float, elastic))),
+                   "group_test": group_test, "lme": {"random_intercept_group": "batch", "batch_levels": unique_batches,
+                           "rmse": float(np.sqrt(np.mean(residual**2))), "converged": lme_fit["converged"],
+                           "sigma_e": lme_fit["sigma_e"], "sigma_batch": lme_fit["sigma_batch"],
+                           "implementation": lme_fit["method"], "optimizer_message": lme_fit.get("optimizer_message")}}
+        return self.q2
+
+    def _permutation_group_test(self, rows: list[dict[str, Any]], y: np.ndarray) -> dict[str, Any]:
+        labels = np.array([str(r.get("policy", "unknown")) for r in rows])
+        batches = np.array([str(r.get("batch", "unknown")) for r in rows])
+        unique = np.unique(labels)
+        if len(unique) < 2:
+            return {"method": "permutation_anova", "p_value": float("nan"), "groups": int(len(unique))}
+        grand = float(np.mean(y))
+        observed = sum(np.sum(labels == group) * (np.mean(y[labels == group]) - grand) ** 2 for group in unique)
+        greater = 0
+        rng = np.random.default_rng(self.config.random_seed)
+        for _ in range(self.config.permutation_count):
+            shuffled = labels.copy()
+            for batch in np.unique(batches):
+                indices = np.flatnonzero(batches == batch)
+                shuffled[indices] = rng.permutation(labels[indices])
+            stat = sum(np.sum(shuffled == group) * (np.mean(y[shuffled == group]) - grand) ** 2 for group in unique)
+            greater += int(stat >= observed - 1e-12)
+        return {"method": "batch-stratified permutation ANOVA", "groups": int(len(unique)), "statistic": float(observed),
+                "p_value": float((greater + 1) / (self.config.permutation_count + 1))}
+
+    def _early_features(self, record: BatteryRecord, n: int) -> dict[str, float]:
+        rows = [r for r in record.rows if _num(r, "cycle") <= n]
+        column = self._soh_column(rows)
+        all_cycle = np.array([_num(r, "cycle") for r in rows])
+        all_soh = np.array([_num(r, column) for r in rows])
+        valid = np.isfinite(all_cycle) & np.isfinite(all_soh)
+        cycle, soh = all_cycle[valid], all_soh[valid]
+        diff = np.diff(soh) if len(soh) > 1 else np.array([])
+        ir = np.array([_num(r, "ir") for r in rows])
+        temp = np.array([_num(r, "tavg") for r in rows])
+        charge = np.array([_num(r, "chargetime") for r in rows])
+        ir_valid = np.isfinite(all_cycle) & np.isfinite(ir)
+        temp_valid = np.isfinite(all_cycle) & np.isfinite(temp)
+        charge_valid = np.isfinite(all_cycle) & np.isfinite(charge)
+        return {"soh_last": float(soh[-1]) if len(soh) else float("nan"),
+                "soh_slope": _linear_slope(cycle, soh),
+                "soh_diff_std": float(np.std(diff)) if len(diff) else float("nan"),
+                "ir_last": float(ir[np.flatnonzero(np.isfinite(ir))[-1]]) if np.any(np.isfinite(ir)) else float("nan"),
+                "ir_slope": _linear_slope(all_cycle[ir_valid], ir[ir_valid]),
+                "tavg_mean": _median_or_nan(temp), "tavg_slope": _linear_slope(all_cycle[temp_valid], temp[temp_valid]),
+                "chargetime_mean": _median_or_nan(charge),
+                "chargetime_slope": _linear_slope(all_cycle[charge_valid], charge[charge_valid])}
+
+    def _predict_curve(self, record: BatteryRecord, cut: int, end: int, method: str) -> tuple[np.ndarray, float]:
+        rows = [r for r in record.rows if _num(r, "cycle") <= cut]
+        column = self._soh_column(rows)
+        x = np.array([_num(r, "cycle") for r in rows])
+        y = np.array([_num(r, column) for r in rows])
+        fits = fit_all_curves(x, y)
+        fit = fits.get(method)
+        if fit is None:
+            return np.full(end - cut, np.nan), float("nan")
+        future_x = np.arange(cut + 1, end + 1, dtype=float)
+        return fit.predict(future_x), fit.eol
+
+    def run_q3(self) -> dict[str, Any]:
+        if not self.metrics:
+            self.build_metrics()
+        full_records = [self.records[str(r["battery_id"])] for r in self.metrics
+                        if not r["is_test"] and r["n_cycles"] >= self.config.validation_end]
+        fit_cache: dict[tuple[str, int], dict[str, CurveFit]] = {}
+
+        def cached_fits(record: BatteryRecord, cut: int) -> dict[str, CurveFit]:
+            key = (record.battery_id, cut)
+            if key not in fit_cache:
+                rows = [r for r in record.rows if _num(r, "cycle") <= cut]
+                column = self._soh_column(rows)
+                x = np.array([_num(r, "cycle") for r in rows])
+                y = np.array([_num(r, column) for r in rows])
+                fit_cache[key] = fit_all_curves(x, y)
+            return fit_cache[key]
+
+        validation_rows = []
+        for n in self.config.prediction_windows:
+            for method in ("linear", "power", "gpr"):
+                actual_all, predicted_all = [], []
+                eol_errors = []
+                for record in full_records:
+                    rows = record.rows
+                    truth_column = self._soh_column(rows)
+                    truth = {int(_num(row, "cycle")): _num(row, truth_column) for row in rows}
+                    fit = cached_fits(record, n).get(method)
+                    target_cycles = np.arange(n + 1, self.config.validation_end + 1)
+                    if fit is None:
+                        pred, eol_from_cut = np.full(len(target_cycles), np.nan), float("nan")
+                    else:
+                        pred, eol_from_cut = fit.predict(target_cycles), fit.eol
+                    actual = np.array([truth.get(int(c), np.nan) for c in target_cycles])
+                    valid = np.isfinite(actual) & np.isfinite(pred)
+                    if np.any(valid):
+                        actual_all.extend(actual[valid]); predicted_all.extend(pred[valid])
+                    # Full-trajectory EoL is a proxy truth because no observed
+                    # battery reaches 80%; it is reported separately.
+                    full_fit = self.curve_fits.get(record.battery_id, {}).get("gpr")
+                    if full_fit is not None and np.isfinite(eol_from_cut) and np.isfinite(full_fit.eol):
+                        eol_errors.append(eol_from_cut - full_fit.eol)
+                a = np.asarray(actual_all); p = np.asarray(predicted_all)
+                if len(a):
+                    validation_rows.append({"window": n, "method": method, "n_points": len(a),
+                                            "rmse": float(np.sqrt(np.mean((a - p) ** 2))),
+                                            "mae": float(np.mean(np.abs(a - p))),
+                                            "mape_pct": float(np.mean(np.abs((a - p) / np.maximum(np.abs(a), 1e-8))) * 100),
+                                            "r2": _r2(a, p),
+                                            "eol_proxy_mae": float(np.mean(np.abs(eol_errors))) if eol_errors else float("nan")})
+        if validation_rows:
+            # Primary judge is trajectory RMSE; MAE is the tie-breaker.
+            best = min(validation_rows, key=lambda row: (to_float(row["rmse"]), to_float(row["mae"])))
+            selected_method = best["method"]
+            selected_window = int(best["window"])
+        else:
+            best = {}; selected_method = "gpr"; selected_window = self.config.validation_cut
+        test_predictions = []
+        for metric in self.metrics:
+            if not metric["is_test"]:
+                continue
+            record = self.records[str(metric["battery_id"])]
+            for method in ("linear", "power", "gpr"):
+                fit = self.curve_fits.get(record.battery_id, {}).get(method)
+                if fit is None:
+                    continue
+                future = np.arange(self.config.validation_cut + 1, self.config.validation_end + 1, dtype=float)
+                values = fit.predict(future)
+                stds = fit.predict_std(future)[1] if method == "gpr" else np.full_like(future, np.nan)
+                row_base = {"battery_id": record.battery_id, "policy": metric["policy"], "method": method}
+                for cycle, value, std in zip(future.astype(int), values, stds):
+                    test_predictions.append({**row_base, "cycle": int(cycle), "soh_pred": float(value),
+                                             "soh_pred_sd": float(std),
+                                             "eol": fit.eol, "eol_spread": metric.get("eol_spread")})
+        # Early-feature regression is an interpretable Severson-style companion
+        # model. It predicts log10(EoL) from observable early summaries.
+        feature_names = ["soh_last", "soh_slope", "soh_diff_std", "ir_last", "ir_slope", "tavg_mean", "tavg_slope", "chargetime_mean", "chargetime_slope"]
+        train_records = [self.records[str(r["battery_id"])] for r in self.metrics if not r["is_test"] and np.isfinite(to_float(r.get("eol_median")))]
+        F = np.array([[self._early_features(rec, self.config.validation_cut).get(name, np.nan) for name in feature_names] for rec in train_records])
+        target = np.log10(np.array([next(m["eol_median"] for m in self.metrics if m["battery_id"] == rec.battery_id) for rec in train_records])) if train_records else np.array([])
+        if len(F) >= 4:
+            F, fmean, fscale = standardise(F)
+            F = np.nan_to_num(F)
+            coef = ridge_fit(np.column_stack([np.ones(len(F)), F]), target, alpha=1.0)
+            severson_predictions = []
+            for rec in self.records.values():
+                if any(m["battery_id"] == rec.battery_id and m["is_test"] for m in self.metrics):
+                    raw_f = np.array([self._early_features(rec, self.config.validation_cut).get(name, np.nan) for name in feature_names])
+                    scaled = np.nan_to_num((raw_f - fmean) / fscale)
+                    severson_predictions.append({"battery_id": rec.battery_id, "eol_pred_severson_style": float(10 ** (np.column_stack([np.ones(1), scaled[None, :]]) @ coef)[0])})
+        else:
+            severson_predictions = []
+        self.q3 = {"status": "ok", "validation": validation_rows, "selected_method": selected_method,
+                   "selected_window": selected_window, "selected_validation": best,
+                   "test_predictions": test_predictions, "early_feature_eol_predictions": severson_predictions,
+                   "note": "EoL validation is indirect because no observed trajectory reaches SOH=0.80; full-trajectory EoL is used as a proxy truth."}
+        return self.q3
+
+    def _strategy_points(self) -> list[dict[str, Any]]:
+        points = []
+        seen = set()
+        for row in self.metrics:
+            strategy = self._normalise_strategy(row.get("c1"), row.get("q1"), row.get("c2"))
+            if strategy is None:
+                continue
+            c1, q1, c2 = strategy
+            key = (round(c1, 8), round(q1, 8), round(c2, 8))
+            if key not in seen:
+                points.append({"c1": c1, "q1": q1, "c2": c2, "policy": row["policy"], "observed": True})
+                seen.add(key)
+        return points
+
+    @staticmethod
+    def _normalise_strategy(c1_value: Any, q1_value: Any, c2_value: Any) -> tuple[float, float, float] | None:
+        """Normalise a two-stage strategy and enforce the Q1=80% single-stage invariant."""
+        c1, q1, c2 = to_float(c1_value), to_float(q1_value), to_float(c2_value)
+        if not np.isfinite(q1):
+            return None
+        q1 = q1 / 100.0 if q1 > 1 else q1
+        c1 = c1 if np.isfinite(c1) else c2
+        c2 = c2 if np.isfinite(c2) else c1
+        if not np.isfinite(c1) or c1 <= 0 or not 0 < q1 <= 0.8:
+            return None
+        if q1 >= 0.8 - 1e-12:
+            c2 = c1
+        if not np.isfinite(c2) or c2 <= 0:
+            return None
+        return float(c1), float(q1), float(c2)
+
+    def _inside_convex_hull(self, candidate: np.ndarray, points: np.ndarray) -> bool:
+        # A strict 3-D convex hull needs at least four non-coplanar points. For
+        # the common Q1-plane layout, use a 2-D hull within that Q1 slice.
+        if len(points) >= 4 and np.linalg.matrix_rank(points - points.mean(axis=0)) >= 3:
+            try:
+                hull = ConvexHull(points)
+                return bool(np.all(hull.equations[:, :3] @ candidate + hull.equations[:, 3] <= 1e-8))
+            except Exception:
+                pass
+        same_q = np.abs(points[:, 1] - candidate[1]) < 1e-8
+        plane = points[same_q][:, [0, 2]]
+        if len(plane) >= 3 and np.linalg.matrix_rank(plane - plane.mean(axis=0)) >= 2:
+            try:
+                hull = ConvexHull(plane)
+                return bool(np.all(hull.equations[:, :2] @ candidate[[0, 2]] + hull.equations[:, 2] <= 1e-8))
+            except Exception:
+                pass
+        return bool(np.all(candidate >= points.min(axis=0) - 1e-8) and np.all(candidate <= points.max(axis=0) + 1e-8))
+
+    @staticmethod
+    def _mahalanobis(candidate: np.ndarray, points: np.ndarray) -> float:
+        mean = points.mean(axis=0)
+        cov = np.cov(points.T) if len(points) > 3 else np.eye(3)
+        cov = np.atleast_2d(cov) + 1e-6 * np.eye(3)
+        delta = candidate - mean
+        return float(np.sqrt(max(delta @ np.linalg.pinv(cov) @ delta, 0.0)))
+
+    def _time_model(self, point: dict[str, Any], cv_offset: float) -> float:
+        q = float(point["q1"])
+        c1, c2 = float(point["c1"]), float(point["c2"])
+        t1 = q / max(c1, 1e-8)
+        t2 = (0.8 - q) / max(c2, 1e-8) if q < 0.8 else 0.0
+        return float(60.0 * max(t1 + t2, 0.0) + cv_offset)
+
+    def run_q4(self) -> dict[str, Any]:
+        if not self.metrics:
+            self.build_metrics()
+        points = self._strategy_points()
+        if not points:
+            self.q4 = {"status": "insufficient_strategy_parameters", "pareto": [], "recommendation": None}
+            return self.q4
+        observed = np.array([[p["c1"], p["q1"], p["c2"]] for p in points], dtype=float)
+        cv_residuals = []
+        for metric in self.metrics:
+            if np.isfinite(to_float(metric.get("mean_chargetime"))):
+                strategy = self._normalise_strategy(metric.get("c1"), metric.get("q1"), metric.get("c2"))
+                if strategy is None:
+                    continue
+                p = dict(zip(("c1", "q1", "c2"), strategy))
+                cv_residuals.append(to_float(metric["mean_chargetime"]) - self._time_model(p, 0.0))
+        cv_offset = _median_or_nan(cv_residuals)
+        if not np.isfinite(cv_offset):
+            cv_offset = 0.0
+        feature_rows = []
+        for row in self.metrics:
+            strategy = self._normalise_strategy(row.get("c1"), row.get("q1"), row.get("c2"))
+            if np.isfinite(to_float(row.get("eol_median"))) and strategy is not None:
+                feature_rows.append((row, strategy))
+        if len(feature_rows) >= 4:
+            X = []
+            y = []
+            for r, (c1, q, c2) in feature_rows:
+                X.append([1, c1, q, c2, c1*c1, q*q, c2*c2, c1*q, q*c2, c1*c2])
+                y.append(r["eol_median"])
+            X = np.asarray(X); y = np.asarray(y)
+            coef = ridge_fit(X, y, alpha=1e-2)
+            predict_life = lambda p: float(np.dot(np.array([1, p[0], p[1], p[2], p[0]**2, p[1]**2, p[2]**2, p[0]*p[1], p[1]*p[2], p[0]*p[2]]), coef))
+        else:
+            nearest = np.array([to_float(r.get("eol_median")) for r in self.metrics if np.isfinite(to_float(r.get("eol_median")))])
+            predict_life = lambda p: float(np.median(nearest)) if len(nearest) else float("nan")
+        self._life_surrogate = predict_life
+        candidates = []
+        candidate_keys = set()
+        for q in self.config.q1_grid:
+            q = q / 100.0 if q > 1 else q
+            for c1 in np.linspace(*self.config.c1_bounds, self.config.grid_size):
+                for c2 in np.linspace(*self.config.c2_bounds, self.config.grid_size):
+                    if q >= 0.8 - 1e-12:
+                        c2 = c1
+                    candidate = np.array([c1, q, c2])
+                    key = tuple(np.round(candidate, 10))
+                    if key in candidate_keys:
+                        continue
+                    candidate_keys.add(key)
+                    if self._inside_convex_hull(candidate, observed):
+                        life = predict_life(candidate)
+                        if np.isfinite(life):
+                            candidates.append({"c1": float(c1), "q1": float(q), "c2": float(c2),
+                                               "charge_time_min": self._time_model({"c1": c1, "q1": q, "c2": c2}, cv_offset),
+                                               "predicted_eol": life, "mahalanobis_distance": self._mahalanobis(candidate, observed),
+                                               "observed": False})
+        # Pareto minimises charge time and maximises lifetime.
+        pareto = []
+        for candidate in candidates:
+            dominated = any(other["charge_time_min"] <= candidate["charge_time_min"] and other["predicted_eol"] >= candidate["predicted_eol"] and
+                            (other["charge_time_min"] < candidate["charge_time_min"] or other["predicted_eol"] > candidate["predicted_eol"])
+                            for other in candidates)
+            if not dominated:
+                pareto.append(candidate)
+        pareto.sort(key=lambda r: (r["charge_time_min"], -r["predicted_eol"]))
+        if pareto:
+            # Knee proxy: normalise both objectives and choose the closest
+            # point to the utopia (fastest + longest life).
+            times = np.array([p["charge_time_min"] for p in pareto]); lives = np.array([p["predicted_eol"] for p in pareto])
+            tn = (times - times.min()) / max(np.ptp(times), 1e-12)
+            ln = (lives.max() - lives) / max(np.ptp(lives), 1e-12)
+            index = int(np.argmin(tn**2 + ln**2))
+            recommendation = dict(pareto[index], decision_rule="Pareto knee / utopia distance")
+        else:
+            recommendation = None
+        status = "ok" if pareto else "no_finite_pareto_candidates"
+        self.q4 = {"status": status, "cv_offset_min": float(cv_offset), "n_candidates": len(candidates),
+                   "pareto": pareto, "recommendation": recommendation,
+                   "bounds": {"c1": self.config.c1_bounds, "c2": self.config.c2_bounds, "q1_grid": self.config.q1_grid},
+                   "note": "Search uses a deterministic grid equivalent to an epsilon-constraint Pareto sweep; candidates are filtered by the observed-strategy convex hull when geometry permits."}
+        return self.q4
+
+    def run_sobol_sensitivity(self, n_base: int = 256) -> list[dict[str, Any]]:
+        """Estimate first-order and total Sobol indices for the Q4 surrogate.
+
+        A six-dimensional Sobol sequence supplies independent A/B matrices;
+        Jansen estimators are used because they are stable for small samples.
+        """
+        if not hasattr(self, "_life_surrogate"):
+            self.run_q4()
+        surrogate = getattr(self, "_life_surrogate", None)
+        if surrogate is None or n_base < 2:
+            return []
+        from scipy.stats import qmc
+
+        exponent = int(math.ceil(math.log2(n_base)))
+        unit = qmc.Sobol(d=6, scramble=True, seed=self.config.random_seed).random_base2(exponent)[:n_base]
+        lower = np.array([self.config.c1_bounds[0], 0.19, self.config.c2_bounds[0]])
+        upper = np.array([self.config.c1_bounds[1], 0.80, self.config.c2_bounds[1]])
+        A = lower + (upper - lower) * unit[:, :3]
+        B = lower + (upper - lower) * unit[:, 3:]
+
+        def evaluate(matrix: np.ndarray) -> np.ndarray:
+            return np.array([surrogate(row) for row in matrix], dtype=float)
+
+        f_a, f_b = evaluate(A), evaluate(B)
+        variance = float(np.var(np.concatenate([f_a, f_b]), ddof=1))
+        if not np.isfinite(variance) or variance <= 1e-12:
+            return []
+        output = []
+        for index, name in enumerate(("C1", "Q1_fraction", "C2")):
+            ab = A.copy()
+            ab[:, index] = B[:, index]
+            f_ab = evaluate(ab)
+            first = 1.0 - float(np.mean((f_b - f_ab) ** 2)) / (2.0 * variance)
+            total = float(np.mean((f_a - f_ab) ** 2)) / (2.0 * variance)
+            output.append({"parameter": name, "first_order": first, "total": total,
+                           "n_base": int(n_base), "estimator": "Jansen"})
+        return output
+
+    def sensitivity_soh_truncation(self) -> list[dict[str, Any]]:
+        """Recompute EoL after capping SOH at one, without altering source rows."""
+        if not self.metrics:
+            self.build_metrics()
+        metric_by_id = {str(row["battery_id"]): row for row in self.metrics}
+        output = []
+        for battery_id, record in sorted(self.records.items()):
+            column = self._soh_column(record.rows)
+            x = np.array([_num(row, "cycle") for row in record.rows])
+            y = np.minimum(np.array([_num(row, column) for row in record.rows]), 1.0)
+            valid = np.isfinite(x) & np.isfinite(y)
+            fits = fit_all_curves(x[valid], y[valid])
+            eols = [fit.eol for fit in fits.values() if np.isfinite(fit.eol)]
+            truncated = float(np.median(eols)) if eols else float("nan")
+            original = to_float(metric_by_id[battery_id].get("eol_median"))
+            delta = 100.0 * (truncated - original) / original if np.isfinite(original) and original else float("nan")
+            output.append({"battery_id": battery_id, "policy": metric_by_id[battery_id].get("policy", ""),
+                           "eol_median_original": original, "eol_median_truncated": truncated,
+                           "delta_pct": delta})
+        return output
+
+    def run_all(self) -> dict[str, Any]:
+        return {"q1": self.run_q1(), "q2": self.run_q2(), "q3": self.run_q3(), "q4": self.run_q4()}
+
+    def export(self, output_dir: str | Path, data_source: str = "user_provided") -> Path:
+        output = Path(output_dir); output.mkdir(parents=True, exist_ok=True)
+        if not self.metrics:
+            self.build_metrics()
+        if not self.q1: self.run_q1()
+        if not self.q2: self.run_q2()
+        if not self.q3: self.run_q3()
+        if not self.q4: self.run_q4()
+        write_csv(output / "q1_battery_metrics.csv", self.metrics)
+        write_csv(output / "q1_policy_summary.csv", self.q1.get("policy_summary", []))
+        write_csv(output / "q1_weibull.csv", self.q1.get("weibull", []))
+        trajectories = []
+        for battery_id, record in self.records.items():
+            for row in record.rows:
+                trajectories.append({"battery_id": battery_id, "policy": row.get("policy", ""),
+                                     "is_test": to_bool(row.get("is_test")), "cycle": row.get("cycle"),
+                                     "soh": row.get("soh"), "soh_smooth": row.get("soh_smooth"),
+                                     "soh_main": row.get(self._soh_column(record.rows))})
+        write_csv(output / "q1_soh_trajectories.csv", trajectories)
+        write_csv(output / "q2_effects.csv", self.q2.get("effects", []))
+        write_csv(output / "q2_vif.csv", self.q2.get("vif", []))
+        write_csv(output / "q2_group_test.csv", [self.q2.get("group_test", {})])
+        write_csv(output / "q3_validation.csv", self.q3.get("validation", []))
+        write_csv(output / "q3_test_predictions.csv", self.q3.get("test_predictions", []))
+        write_csv(output / "q3_early_feature_eol.csv", self.q3.get("early_feature_eol_predictions", []))
+        write_csv(output / "q4_pareto.csv", self.q4.get("pareto", []))
+        write_csv(output / "q4_sobol.csv", self.run_sobol_sensitivity())
+        write_csv(output / "sensitivity_soh_truncation.csv", self.sensitivity_soh_truncation())
+        (output / "q4_recommendation.json").write_text(json.dumps(_json_safe(self.q4.get("recommendation")), ensure_ascii=False, indent=2), encoding="utf-8")
+        manifest = {"data_source": data_source, "synthetic_demo": data_source == "synthetic_demo",
+                    "config": _json_safe(self.config.__dict__), "q1": {"n_batteries": len(self.metrics), "n_policies": len(self.q1.get("policy_summary", []))},
+                    "q2": {"status": self.q2.get("status")}, "q3": {"selected_method": self.q3.get("selected_method"), "selected_window": self.q3.get("selected_window")},
+                    "q4": {"status": self.q4.get("status"), "n_pareto": len(self.q4.get("pareto", []))}}
+        (output / "manifest.json").write_text(json.dumps(_json_safe(manifest), ensure_ascii=False, indent=2), encoding="utf-8")
+        self._plot(output, data_source=data_source)
+        return output
+
+    def _plot(self, output: Path, data_source: str) -> None:
+        from .figures import export_nature_figures
+
+        export_nature_figures(self, output / "figures", data_source=data_source)

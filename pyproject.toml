@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "battery-fast-charge-modeling"
+version = "0.1.0"
+description = "Reproducible Q1-Q4 implementation for fast-charging battery aging modeling"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { file = "LICENSE" }
+keywords = ["battery", "fast-charging", "degradation", "pareto", "sensitivity-analysis"]
+dependencies = [
+  "numpy>=1.24",
+  "scipy>=1.10",
+  "matplotlib>=3.7",
+]
+
+[project.optional-dependencies]
+xlsx = [
+  "pandas>=2.0",
+  "openpyxl>=3.1",
+]
+
+[project.scripts]
+battery-model = "battery_modeling.cli:main"
+battery-audit = "battery_modeling.audit:main"
+
+[tool.setuptools]
+packages = ["battery_modeling"]

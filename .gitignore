@@ -1,0 +1,30 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+build/
+dist/
+.venv/
+venv/
+.DS_Store
+.idea/
+.vscode/
+
+# Generated analyses and local datasets
+outputs/
+data/
+*.csv
+*.tsv
+*.xlsx
+*.xls
+
+# Manuscripts and submission artifacts are intentionally not part of this repo
+paper_delivery/
+论文*/
+*.pdf
+*.docx
+*.zip
+
