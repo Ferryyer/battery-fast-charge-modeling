@@ -1,8 +1,18 @@
 # Battery Fast-Charge Modeling · 电池快充建模
 
+[![skills.sh](https://skills.sh/b/Ferryyer/battery-fast-charge-modeling?style=flat-square)](https://skills.sh/Ferryyer/battery-fast-charge-modeling)
+
 一个可复现的 Python 建模管线，用于分析快充策略、锂离子电池寿命与多目标充电策略。项目覆盖数据校验、寿命外推、批次效应、截断验证、Pareto 搜索、敏感性分析以及结论级对抗审计。
 
+> **English Summary**: Reproducible Python pipeline and Agent Skill for lithium-ion battery fast-charging degradation modeling—covering SOH/EoL extrapolation (linear, power-law, Gaussian Process Regression), batch/policy effect diagnostics (VIF, within-batch permutation tests, BH-FDR), early-cycle lifetime prediction, CC-CV multi-objective Pareto protocol optimization with Sobol sensitivity analysis, adversarial data-leakage auditing, and publication-grade `SVG`/`PDF`/`TIFF` figure export.
+
 本仓库是代码公开版：不包含竞赛论文、提交文件、真实实验数据或预先计算的结果。内置确定性合成数据只用于测试和演示，不能作为实验或竞赛结论。
+
+## 安装 Agent Skill（Claude Code / Codex / Cursor / Antigravity）
+
+```sh
+npx skills add Ferryyer/battery-fast-charge-modeling
+```
 
 ## 功能
 

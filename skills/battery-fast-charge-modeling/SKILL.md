@@ -1,0 +1,74 @@
+---
+name: battery-fast-charge-modeling
+description: >-
+  Model lithium-ion battery fast-charging degradation, extrapolate State of Health (SOH) End-of-Life (EoL) via linear, power-law, and GPR models, evaluate charging policy and batch effects (VIF, within-batch permutation tests, BH-FDR), validate early-cycle SOH prediction, solve CC-CV multi-objective Pareto optimal charging protocols with Sobol sensitivity, and run adversarial data-leakage audits.
+  Use when the user wants to model battery cycle aging, optimize fast-charging C-rate policies, run early SOH/EoL prediction, export publication-grade SVG/PDF/TIFF battery figures, or audit battery modeling claims.
+  触发词：锂离子电池快充寿命建模、SOH 衰减外推与早期预测、多目标充电策略 Pareto 寻优、Sobol 敏感性分析、建模数据泄漏对抗审计。
+  Do NOT present built-in deterministic synthetic (--demo) outputs as real experimental or competition conclusions.
+compatibility: Requires Python 3.10+, numpy, scipy, matplotlib (optional pandas and openpyxl for XLSX inputs)
+---
+
+# Battery Fast-Charge Modeling
+
+Run reproducible Q1–Q4 lithium-ion fast-charging lifetime modeling, multi-objective Pareto optimization, publication figure export, and adversarial conclusion auditing with `battery_modeling`.
+
+## Setup
+
+Install the package in an isolated virtual environment (Python 3.10+):
+
+```sh
+python3 -m venv .venv
+source .venv/bin/activate
+python3 -m pip install -e .
+# Optional XLSX support:
+python3 -m pip install -e '.[xlsx]'
+```
+
+## Workflows
+
+### 1. Deterministic Synthetic Smoke Run (`--demo`)
+
+Verify the full Q1–Q4 pipeline without external datasets:
+
+```sh
+battery-model --demo --output-dir outputs/demo --permutations 200
+```
+
+All generated figures carry a synthetic-demo watermark and must never be cited as real cell evidence.
+
+### 2. Modeling User Cycle & Policy Data
+
+Provide per-cycle aging curves and per-cell charging policy metadata (`CSV`, `TSV`, `JSON`, or `XLSX`):
+
+```sh
+battery-model \
+  --cycle-train /path/to/cycle_train.csv \
+  --battery-summary /path/to/battery_summary.csv \
+  --output-dir outputs/real
+```
+
+- **`cycle_train` required columns**: `battery_id`, `cycle`, `SOH` (optional: `SOH_smooth`, `IR`, `Tavg`, `chargetime`).
+- **`battery_summary` recommended columns**: `battery_id`, `policy`, `batch`, `C1`, `Q1` (accepts either percentage `19..80` or fraction `0.19..0.80`), `C2`, `is_test`.
+
+### 3. Adversarial Conclusion & Leakage Audit
+
+Run an independent audit before reporting conclusions:
+
+```sh
+battery-audit \
+  --cycle-train /path/to/cycle_train.csv \
+  --battery-summary /path/to/battery_summary.csv \
+  --output-dir outputs/real/audit
+```
+
+Inspect `outputs/real/audit` (`Markdown`, `CSV`, `JSON`):
+- `FAIL` blocks reporting until data leakage or boundary violations are fixed.
+- `WARN` requires downgrading claim strength (e.g., proxy ranking rather than verified absolute EoL).
+
+## Methodological Invariants
+
+- **`IR=0` handling**: Treat `IR=0` as missing internal resistance while keeping valid `SOH` values.
+- **`SOH>1` retention**: Keep early formation or noise points above `1.0` with explicit flags instead of silently clipping.
+- **No `SOH=0.80` crossing**: When observed cycles do not cross `SOH=0.80`, report extrapolated EoL strictly as a relative ranking proxy, not verified absolute cycle life.
+- **Strict truncation anti-leakage**: Reject fits if `is_test` cells contain post-truncation observations.
+- **Figure QA**: Check `outputs/*/figures/QA_NOTES.md` alongside exported `SVG`, `PDF`, `300 dpi PNG`, and `600 dpi TIFF` artifacts.
