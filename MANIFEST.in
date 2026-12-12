@@ -1,0 +1,5 @@
+include AGENTS.md
+include .claude-plugin/plugin.json
+include skills/battery-fast-charge-modeling/SKILL.md
+include tests/__init__.py
+include tests/test_*.py

@@ -14,7 +14,8 @@ Run reproducible Q1–Q4 lithium-ion fast-charging lifetime modeling, multi-obje
 
 ## Setup
 
-Install the package in an isolated virtual environment (Python 3.10+):
+Install the package in an isolated virtual environment (Python 3.10+). From a checkout
+or an unpacked source distribution, use the directory containing `pyproject.toml`.
 
 ```sh
 python3 -m venv .venv
@@ -23,6 +24,11 @@ python3 -m pip install -e .
 # Optional XLSX support:
 python3 -m pip install -e '.[xlsx]'
 ```
+
+If you installed only the skill, download the wheel and checksum file from
+[GitHub Releases](https://github.com/Ferryyer/battery-fast-charge-modeling/releases),
+verify the SHA-256 digest and install the local wheel in the virtual environment.
+Confirm installation with `battery-model --demo --check-input`.
 
 ## Workflows
 
