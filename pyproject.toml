@@ -1,14 +1,22 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "battery-fast-charge-modeling"
-version = "0.1.0"
-description = "Reproducible Q1-Q4 implementation for fast-charging battery aging modeling"
+version = "0.2.0"
+description = "Check battery train/test splits, model SOH degradation, and audit fast-charge lifetime estimates."
 readme = "README.md"
 requires-python = ">=3.10"
-license = { file = "LICENSE" }
+license = "PolyForm-Noncommercial-1.0.0"
+license-files = ["LICENSE"]
+authors = [{ name = "Ferryyer" }]
+classifiers = [
+  "Environment :: Console",
+  "Intended Audience :: Science/Research",
+  "Programming Language :: Python :: 3",
+  "Topic :: Scientific/Engineering",
+]
 keywords = ["battery", "fast-charging", "degradation", "pareto", "sensitivity-analysis"]
 dependencies = [
   "numpy>=1.24",
@@ -21,6 +29,11 @@ xlsx = [
   "pandas>=2.0",
   "openpyxl>=3.1",
 ]
+
+[project.urls]
+Repository = "https://github.com/Ferryyer/battery-fast-charge-modeling"
+Issues = "https://github.com/Ferryyer/battery-fast-charge-modeling/issues"
+Releases = "https://github.com/Ferryyer/battery-fast-charge-modeling/releases"
 
 [project.scripts]
 battery-model = "battery_modeling.cli:main"

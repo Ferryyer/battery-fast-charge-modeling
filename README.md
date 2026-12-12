@@ -2,17 +2,59 @@
 
 [![skills.sh](https://skills.sh/b/Ferryyer/battery-fast-charge-modeling?style=flat-square)](https://skills.sh/Ferryyer/battery-fast-charge-modeling)
 
-一个可复现的 Python 建模管线，用于分析快充策略、锂离子电池寿命与多目标充电策略。项目覆盖数据校验、寿命外推、批次效应、截断验证、Pareto 搜索、敏感性分析以及结论级对抗审计。
+先检查锂离子电池的训练与测试分组，再比较三种 SOH 衰减模型、审计寿命估计，分析充电速度与代理寿命的权衡。
 
-> **English Summary**: Reproducible Python pipeline and Agent Skill for lithium-ion battery fast-charging degradation modeling—covering SOH/EoL extrapolation (linear, power-law, Gaussian Process Regression), batch/policy effect diagnostics (VIF, within-batch permutation tests, BH-FDR), early-cycle lifetime prediction, CC-CV multi-objective Pareto protocol optimization with Sobol sensitivity analysis, adversarial data-leakage auditing, and publication-grade `SVG`/`PDF`/`TIFF` figure export.
+Check cell-level train/test splits, compare linear, power-law and Gaussian process models,
+and audit fast-charge lifetime estimates from local cycle data.
 
-本仓库是代码公开版：不包含竞赛论文、提交文件、真实实验数据或预先计算的结果。内置确定性合成数据只用于测试和演示，不能作为实验或竞赛结论。
+[下载与版本说明 / Releases](https://github.com/Ferryyer/battery-fast-charge-modeling/releases) · [PolyForm Noncommercial 1.0.0](https://github.com/Ferryyer/battery-fast-charge-modeling/blob/main/LICENSE)
+
+## 快速检查 / Quick start
+
+在已克隆的仓库中使用 Python 3.10+ 虚拟环境。Run these commands from the checkout in a Python 3.10+ virtual environment.
+
+```sh
+python -m pip install .
+battery-model --demo --check-input
+```
+
+预览只打印 JSON。以下为合成示例的输出。The synthetic preview prints JSON without fitting models or writing files.
+
+```json
+{
+  "data_source": "synthetic_demo",
+  "validation_cut": 150,
+  "cycle_rows": 9350,
+  "skipped_cycle_rows": 0,
+  "unused_summary_rows": 0,
+  "n_batteries": 49,
+  "n_train": 40,
+  "n_test": 9,
+  "n_inferred_train": 0,
+  "n_inferred_test": 0
+}
+```
+
+也可在 [GitHub Releases](https://github.com/Ferryyer/battery-fast-charge-modeling/releases) 下载
+`.whl` 和 `SHA256SUMS`，核对摘要后在下载目录运行以下命令。
+To install the release wheel, verify its SHA-256 digest and run the following commands from the download directory.
+
+```sh
+python -m pip install ./battery_fast_charge_modeling-0.2.0-py3-none-any.whl
+battery-model --demo --check-input
+```
+
+合成示例只用于检验软件。仓库不含真实实验数据、论文或预先计算的结果。
+Synthetic results cannot verify physical cell lifetime.
 
 ## 安装 Agent Skill（Claude Code / Codex / Cursor / Antigravity）
 
 ```sh
 npx skills add Ferryyer/battery-fast-charge-modeling
 ```
+
+技能提供工作步骤。运行命令还需单独安装上面的 Python 包。
+The skill provides instructions. Install the Python package separately to run the CLI.
 
 ## 功能
 
