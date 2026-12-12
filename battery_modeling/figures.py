@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
@@ -10,6 +11,7 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib as mpl
+from matplotlib import font_manager
 import matplotlib.pyplot as plt
 import numpy as np
 
@@ -40,10 +42,42 @@ def _policy_label(policy: str) -> str:
     return POLICY_LABELS.get(str(policy), str(policy))
 
 
-def _style() -> None:
+_CJK_FAMILIES = (
+    "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "SimHei",
+    "Noto Sans CJK SC", "Noto Sans SC", "Source Han Sans SC",
+    "Source Han Sans CN", "WenQuanYi Micro Hei",
+    "Noto Sans CJK JP", "Arial Unicode MS",
+)
+
+
+def _figure_font() -> str:
+    """Pick a local font that can render the labels and the demo notice."""
+    installed = {entry.name for entry in font_manager.fontManager.ttflist}
+    for family in _CJK_FAMILIES:
+        if family not in installed:
+            continue
+        try:
+            props = font_manager.FontProperties(family=family)
+            path = font_manager.findfont(props, fallback_to_default=False)
+            font = font_manager.get_font(path)
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if all(font.get_char_index(ord(char)) for char in "电池寿命合成数据演示｜不可作为竞赛结论"):
+            return family
+    warnings.warn(
+        "No supported CJK font found. Chinese labels and the synthetic demo notice "
+        "may be unreadable. Install Noto Sans CJK SC or WenQuanYi Micro Hei and rerun.",
+        UserWarning,
+        stacklevel=2,
+    )
+    return "DejaVu Sans"
+
+
+def _style() -> str:
+    family = _figure_font()
     mpl.rcParams.update({
         "font.family": "sans-serif",
-        "font.sans-serif": ["PingFang SC", "Hiragino Sans GB", "Arial Unicode MS", "Arial", "DejaVu Sans"],
+        "font.sans-serif": [family],
         "font.size": 7,
         "axes.titlesize": 8,
         "axes.labelsize": 7,
@@ -59,6 +93,7 @@ def _style() -> None:
         "pdf.fonttype": 42,
         "savefig.facecolor": "white",
     })
+    return family
 
 
 def _panel(ax: plt.Axes, label: str) -> None:
@@ -283,9 +318,10 @@ def _q4(pipeline: Any, directory: Path, data_source: str) -> None:
     _save(fig, directory, "fig_q4_calibration_and_pareto", data_source)
 
 
+@mpl.rc_context()
 def export_nature_figures(pipeline: Any, directory: str | Path, data_source: str = "user_provided") -> Path:
     """Export four source-traceable Chinese figure sets as SVG/PDF/PNG/TIFF."""
-    _style()
+    family = _style()
     target = Path(directory)
     _q1(pipeline, target, data_source)
     _q2(pipeline, target, data_source)
@@ -295,7 +331,7 @@ def export_nature_figures(pipeline: Any, directory: str | Path, data_source: str
         "# 图件 QA 说明\n\n"
         f"- 数据来源标记：{data_source}\n"
         "- 图型：定量网格；Q1–Q4 各图均有主证据与验证/诊断证据。\n"
-        "- 最终宽度：183 mm（双栏）；中文字体优先使用苹方/冬青黑体。\n"
+        f"- 最终宽度：183 mm（双栏）；绘图字体：{family}。\n"
         "- 导出：可编辑 SVG/PDF，300 dpi PNG，600 dpi TIFF。\n"
         "- 区间：LME 为正态近似 95% CI；GPR 阴影为均值 ±1.96 个预测标准差。\n"
         "- 完整定量源数据位于上一级输出目录的 CSV/JSON 文件。\n"

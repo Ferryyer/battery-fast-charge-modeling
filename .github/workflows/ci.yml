@@ -32,9 +32,16 @@ jobs:
         run: |
           battery-model --help
           battery-audit --help
+      - name: Provide a Chinese font for headless plots
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fonts-wqy-microhei
       - name: Test synthetic Q1–Q4 exports and leakage boundaries
         env:
           MPLBACKEND: Agg
           OPENBLAS_NUM_THREADS: "1"
           OMP_NUM_THREADS: "1"
-        run: python -m pytest -q tests
+        run: >-
+          python -m pytest -q tests
+          -W 'error:Glyph:UserWarning'
+          -W 'error:No supported CJK font:UserWarning'
