@@ -16,7 +16,8 @@ import matplotlib.ticker as mticker
 import numpy as np
 
 from .audit import _leave_one_batch
-from .figures import ACCENT, METHOD, NEUTRAL, PALE, POLICY_LABELS, SIGNAL, _panel, _policy_label
+from .figures import ACCENT, METHOD, NEUTRAL, PALE, SIGNAL, _panel, _policy_label
+from .figures import _style as _base_style
 from .io import write_csv
 from .models import fit_all_curves
 from .pipeline import BatteryPipeline, PipelineConfig
@@ -25,27 +26,16 @@ from .pipeline import BatteryPipeline, PipelineConfig
 figure_width_mm = 183
 
 
-def _style() -> None:
+def _style() -> str:
+    family = _base_style()
     mpl.rcParams.update({
-        "font.family": "sans-serif",
-        "font.sans-serif": ["PingFang SC", "Hiragino Sans GB", "Arial Unicode MS", "Arial", "DejaVu Sans"],
         "mathtext.fontset": "dejavusans",
         "mathtext.default": "regular",
-        "font.size": 7,
-        "axes.titlesize": 8,
-        "axes.labelsize": 7,
         "xtick.labelsize": 6.3,
         "ytick.labelsize": 6.3,
         "legend.fontsize": 6.2,
-        "axes.spines.top": False,
-        "axes.spines.right": False,
-        "axes.linewidth": 0.7,
-        "axes.unicode_minus": False,
-        "legend.frameon": False,
-        "svg.fonttype": "none",
-        "pdf.fonttype": 42,
-        "savefig.facecolor": "white",
     })
+    return family
 
 
 def _save(fig: plt.Figure, directory: Path, stem: str) -> None:
@@ -320,9 +310,10 @@ def _figure_q4_decision_logic(pipeline: BatteryPipeline, directory: Path) -> Non
     _save(fig, directory, "fig_q4_sensitivity_feasibility_and_calibration")
 
 
+@mpl.rc_context()
 def export_additional_figures(pipeline: BatteryPipeline, directory: str | Path) -> Path:
     """Export four additional robustness-led figure sets and their source data."""
-    _style()
+    family = _style()
     if not pipeline.q4:
         pipeline.run_all()
     target = Path(directory)
@@ -337,6 +328,7 @@ def export_additional_figures(pipeline: BatteryPipeline, directory: str | Path) 
     contract = {
         "archetype": "quantitative grid",
         "backend": "Python/matplotlib",
+        "font_family": family,
         "final_width_mm": 183,
         "source_observations": {"batteries": len(pipeline.metrics), "cycles": len(pipeline.cycles)},
         "figures": {

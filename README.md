@@ -57,6 +57,14 @@ python3 -m battery_modeling.cli --demo --output-dir outputs/demo --permutations 
 
 所有演示图片都会标注“合成数据演示｜不可作为竞赛结论”。
 
+### 中文图表字体 / Chinese figure labels
+
+导出前请安装含中文的字体，例如苹方、微软雅黑、思源黑体或文泉驿微米黑。Debian 和 Ubuntu 可安装 `fonts-wqy-microhei`。重新启动 Python 后再导图，在 `figures/QA_NOTES.md` 核对所用字体。缺字会影响坐标、图例和合成数据声明。
+
+Install a local Chinese font such as Noto Sans CJK SC or WenQuanYi Micro Hei before exporting.
+Restart Python and check the selected font in `figures/QA_NOTES.md`. Editable SVGs also need
+a suitable font on the viewing device. Use the PNG or PDF for sharing across machines.
+
 ## 使用自己的数据
 
 ```sh

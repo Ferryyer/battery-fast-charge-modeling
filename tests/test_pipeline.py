@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
+
+import matplotlib as mpl
 
 from battery_modeling.demo import make_demo_data
 from battery_modeling.pipeline import BatteryPipeline, PipelineConfig
@@ -19,14 +22,22 @@ class PipelineSmokeTest(unittest.TestCase):
         self.assertIn(result["q3"]["selected_method"], {"linear", "power", "gpr"})
         self.assertEqual(result["q4"]["status"], "ok")
         with tempfile.TemporaryDirectory() as directory:
-            output = pipeline.export(Path(directory))
+            original_fonts = list(mpl.rcParams["font.sans-serif"])
+            output = pipeline.export(Path(directory), data_source="synthetic_demo")
+            self.assertEqual(mpl.rcParams["font.sans-serif"], original_fonts)
             self.assertTrue((output / "q1_battery_metrics.csv").exists())
             self.assertTrue((output / "q1_weibull.csv").exists())
             self.assertTrue((output / "q3_test_predictions.csv").exists())
             self.assertTrue((output / "q4_sobol.csv").exists())
             self.assertTrue((output / "q4_recommendation.json").exists())
             self.assertTrue((output / "figures" / "fig_q4_calibration_and_pareto.svg").exists())
-            self.assertTrue((output / "figures" / "QA_NOTES.md").exists())
+            figures = output / "figures"
+            self.assertIn("绘图字体", (figures / "QA_NOTES.md").read_text(encoding="utf-8"))
+            svgs = list(figures.glob("*.svg"))
+            self.assertEqual(len(svgs), 4)
+            for svg in svgs:
+                labels = "".join(ET.parse(svg).getroot().itertext())
+                self.assertIn("合成数据演示｜不可作为竞赛结论", labels, svg.name)
 
     def test_official_cycle_12_interpolation_and_ir_zero(self):
         cycles, summary = make_demo_data(n_full=2, n_test=0)
