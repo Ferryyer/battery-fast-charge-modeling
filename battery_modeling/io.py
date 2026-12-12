@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import csv
 import json
+import math
+import re
 from pathlib import Path
 from typing import Any
 
@@ -33,18 +35,54 @@ def _normalise(text: str) -> str:
     return "".join(str(text).strip().lower().replace(" ", "").replace("-", "_").split())
 
 
+_TEST_HEADERS = {_normalise(name) for name in ALIASES["is_test"]}
+
+
+def _test_flag(value: Any) -> bool | None:
+    """Parse a split marker without silently treating an unknown value as training."""
+    if value is None:
+        return None
+    text = str(value).strip().casefold()
+    if text in {"", "nan", "<na>"}:
+        return None
+    if re.fullmatch(r"[01](?:\.0+)?", text):
+        return text.startswith("1")
+    if text in {"true", "yes", "y", "test", "是", "测试", "测试集"}:
+        return True
+    if text in {"false", "no", "n", "train", "training", "否", "训练", "训练集"}:
+        return False
+    raise ValueError("invalid is_test marker, expected a boolean, 0/1, train/test or a blank")
+
+
 def canonicalise_row(row: dict[str, Any]) -> dict[str, Any]:
     normalised = {_normalise(k): v for k, v in row.items()}
     out: dict[str, Any] = {}
+    # Check every alias before normalization can overwrite conflicting columns.
+    flags = {_test_flag(v) for k, v in row.items() if _normalise(k) in _TEST_HEADERS}
+    flags.discard(None)
+    if len(flags) > 1:
+        raise ValueError("conflicting is_test columns in the same row")
+    if flags:
+        out["is_test"] = flags.pop()
     for canonical, names in ALIASES.items():
+        if canonical == "is_test":
+            continue
         for name in names:
             value = normalised.get(_normalise(name))
             if value not in (None, ""):
                 out[canonical] = value
                 break
     for key, value in row.items():
-        if key not in out and key not in normalised:
+        if key not in out and key not in normalised and _normalise(key) not in _TEST_HEADERS:
             out[key] = value
+    if "battery_id" in out:
+        bid = out["battery_id"]
+        if isinstance(bid, float):
+            if not math.isfinite(bid):
+                raise ValueError("missing or non-finite battery_id")
+            if bid.is_integer():
+                bid = int(bid)
+        out["battery_id"] = str(bid).strip()
     return out
 
 
@@ -58,6 +96,9 @@ def read_table(path: str | Path) -> list[dict[str, Any]]:
             handle.seek(0)
             dialect = csv.Sniffer().sniff(sample, delimiters=",\t;")
             rows = csv.DictReader(handle, dialect=dialect)
+            headers = rows.fieldnames or []
+            if any(headers.count(key) > 1 for key in headers if _normalise(key) in _TEST_HEADERS):
+                raise ValueError("duplicate is_test header in cycle or summary table")
             return [canonicalise_row(dict(row)) for row in rows]
     if suffix == ".json":
         payload = json.loads(path.read_text(encoding="utf-8"))
@@ -104,4 +145,4 @@ def to_float(value: Any, default: float = float("nan")) -> float:
 
 
 def to_bool(value: Any) -> bool:
-    return str(value).strip().lower() in {"1", "true", "yes", "y", "是", "测试", "test"}
+    return _test_flag(value) is True

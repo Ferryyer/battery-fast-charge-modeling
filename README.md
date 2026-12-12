@@ -91,6 +91,48 @@ a suitable font on the viewing device. Use the PNG or PDF for sharing across mac
 
 ## 使用自己的数据
 
+### 拟合前预览 / Check the split before fitting
+
+```sh
+battery-model --demo --check-input
+battery-model --cycle-train cycle_train.csv --battery-summary battery_summary.csv --check-input
+```
+
+第一条命令的合成示例含 9,350 行，40 块训练电池和 9 块测试电池，标签全部来自输入。
+第二条命令检查自己的表格。预览只打印汇总，不拟合、不绘图、不创建输出目录。
+检查 `skipped_cycle_rows`（缺少编号或循环数无效）、`unused_summary_rows`（未匹配的汇总行）
+和 `n_inferred_train`、`n_inferred_test`（未明确分组的电池），再决定是否运行完整分析。
+预览不评估模型质量或策略参数是否足够。
+
+Use `--check-input` to inspect split counts and unmatched rows before fitting. Review inferred
+labels, especially when a spreadsheet mixes numeric and text IDs. A clean preview only
+checks the inputs. Run the separate audit for model diagnostics.
+
+可将下面的合成内容保存为 `cycle_train.csv`，再运行
+`battery-model --cycle-train cycle_train.csv --check-input`。这里 A 明确标为训练电池，
+B 未提供标签且观测止于第 150 次，预览给出 `n_train=1`、`n_test=1` 和 `n_inferred_test=1`。
+
+```csv
+battery_id,cycle,SOH,is_test
+A,1,1.002,train
+A,2,1.001,
+A,3,0.999,
+B,148,0.977,
+B,149,0.976,
+B,150,0.975,
+```
+
+同一电池的 `is_test` 在循环表、汇总表和别名列之间必须一致。接受布尔值、`0/1`（含 `0.0/1.0`）、
+`train/test`、`否/是`、`训练集/测试集`。空白不覆盖已声明的标签。整块电池都未标注时，
+最后一次有效 SOH 观测不超过截断点（默认第 150 次）的电池归为测试组。测试电池在截断点之后
+不能有任何循环行，即使该行 SOH 缺失。汇总表的电池编号必须唯一，循环序号必须是整数。
+
+If labels conflict or are unknown, resolve them in the source tables before continuing.
+Loading a new dataset on the same Python pipeline clears previous records and fitted results,
+including when the new load fails.
+
+### 完整建模
+
 ```sh
 battery-model \
   --cycle-train /path/to/cycle_train.csv \
