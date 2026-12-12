@@ -36,15 +36,17 @@ jobs:
           python -m pip install dist/*.whl
       - name: Check for syntax and name errors
         run: ruff check --target-version py310 --select E9,F63,F7,F82 battery_modeling tests .github/ci
-      - name: Check the source archive, installed license and CLIs outside the checkout
-        run: python -I .github/ci/check_distribution.py
       - name: Provide a Chinese font for headless plots
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends fonts-wqy-microhei
+      # The supplementary CLI imports Matplotlib and caches discovered fonts.
+      - name: Check the source archive, installed license and CLIs outside the checkout
+        run: python -I .github/ci/check_distribution.py
       - name: Test synthetic Q1–Q4 exports and leakage boundaries
         env:
           MPLBACKEND: Agg
+          MPLCONFIGDIR: ${{ runner.temp }}/matplotlib-tests
           OPENBLAS_NUM_THREADS: "1"
           OMP_NUM_THREADS: "1"
         run: >-
