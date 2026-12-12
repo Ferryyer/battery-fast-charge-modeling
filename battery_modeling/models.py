@@ -63,17 +63,17 @@ def _crossing(x: np.ndarray, y: np.ndarray, threshold: float = 0.8) -> float:
     return float((threshold - intercept) / slope)
 
 
-def fit_linear(x: np.ndarray, y: np.ndarray) -> CurveFit:
+def fit_linear(x: np.ndarray, y: np.ndarray, *, threshold: float = 0.8) -> CurveFit:
     design = np.column_stack([np.ones(len(x)), x])
     beta, *_ = np.linalg.lstsq(design, y, rcond=None)
     pred = design @ beta
     residuals = y - pred
     aic, bic = _information_criteria(residuals, 2)
     return CurveFit("linear", tuple(map(float, beta)), lambda z: beta[0] + beta[1] * z,
-                    _crossing(x, pred), float(np.sqrt(np.mean(residuals**2))), aic, bic)
+                    _crossing(x, pred, threshold), float(np.sqrt(np.mean(residuals**2))), aic, bic)
 
 
-def fit_power(x: np.ndarray, y: np.ndarray) -> CurveFit:
+def fit_power(x: np.ndarray, y: np.ndarray, *, threshold: float = 0.8) -> CurveFit:
     # The intercept is fitted too; this avoids assuming the first measured
     # cycle is exactly SOH=1 while retaining the planned 1-a*n^b shape.
     def fn(z: np.ndarray, intercept: float, a: float, b: float) -> np.ndarray:
@@ -89,16 +89,16 @@ def fit_power(x: np.ndarray, y: np.ndarray) -> CurveFit:
         )
         beta = result.x
     except (ValueError, RuntimeError):
-        linear = fit_linear(x, y)
+        linear = fit_linear(x, y, threshold=threshold)
         return CurveFit("power", linear.params, linear.predict_fn, linear.eol, linear.rmse, linear.aic, linear.bic)
     pred = fn(x, *beta)
     residuals = y - pred
     aic, bic = _information_criteria(residuals, 3)
     intercept, rate, exponent = map(float, beta)
-    if intercept <= 0.8 or rate <= 0 or exponent <= 0:
-        eol = _crossing(x, fn(x, *beta))
+    if intercept <= threshold or rate <= 0 or exponent <= 0:
+        eol = _crossing(x, pred, threshold)
     else:
-        eol = float(((intercept - 0.8) / rate) ** (1.0 / exponent))
+        eol = float(((intercept - threshold) / rate) ** (1.0 / exponent))
     return CurveFit("power", tuple(map(float, beta)), lambda z: fn(z, *beta), eol,
                     float(np.sqrt(np.mean(residuals**2))), aic, bic)
 
@@ -135,8 +135,8 @@ class GPRCurve:
         return pred, np.sqrt(variance + self.noise**2)
 
 
-def fit_gpr(x: np.ndarray, y: np.ndarray) -> CurveFit:
-    linear = fit_linear(x, y)
+def fit_gpr(x: np.ndarray, y: np.ndarray, *, threshold: float = 0.8) -> CurveFit:
+    linear = fit_linear(x, y, threshold=threshold)
     residual = y - linear.predict(x)
     length_scale = max(float(np.ptp(x)) / 3.0, 3.0)
     # A non-zero nugget is essential here: SOH_smooth can be almost exactly
@@ -156,19 +156,20 @@ def fit_gpr(x: np.ndarray, y: np.ndarray) -> CurveFit:
     aic, bic = _information_criteria(residuals, 4)
     grid = np.linspace(float(np.min(x)), max(float(np.max(x)) * 3.0, 2000.0), 1600)
     grid_pred = np.asarray(model.predict(grid), dtype=float)
-    eol = _crossing(grid, grid_pred)
+    eol = _crossing(grid, grid_pred, threshold)
     return CurveFit("gpr", (linear.params[0], linear.params[1], length_scale, signal, noise),
                     lambda z: np.asarray(model.predict(z), dtype=float), eol,
                     float(np.sqrt(np.mean(residuals**2))), aic, bic,
                     lambda z: model.predict(z, return_std=True))
 
 
-def fit_all_curves(x: np.ndarray, y: np.ndarray) -> dict[str, CurveFit]:
+def fit_all_curves(x: np.ndarray, y: np.ndarray, *, threshold: float = 0.8) -> dict[str, CurveFit]:
     valid = np.isfinite(x) & np.isfinite(y)
     x, y = np.asarray(x[valid], dtype=float), np.asarray(y[valid], dtype=float)
     if len(x) < 3:
         return {}
-    return {name: fit(x, y) for name, fit in (("linear", fit_linear), ("power", fit_power), ("gpr", fit_gpr))}
+    return {name: fit(x, y, threshold=threshold)
+            for name, fit in (("linear", fit_linear), ("power", fit_power), ("gpr", fit_gpr))}
 
 
 def standardise(X: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:

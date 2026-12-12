@@ -52,7 +52,9 @@ battery-model \
 
 ### 3. Adversarial Conclusion & Leakage Audit
 
-Run an independent audit before reporting conclusions:
+Run an independent audit before reporting conclusions. Use the same `--threshold` SOH fraction
+(default `0.80`) for modeling, auditing and supplementary figures. Check `q1.eol_diagnostics`
+in `manifest.json` for raw downward crossings and three-model spread denominators.
 
 ```sh
 battery-audit \
@@ -69,6 +71,6 @@ Inspect `outputs/real/audit` (`Markdown`, `CSV`, `JSON`):
 
 - **`IR=0` handling**: Treat `IR=0` as missing internal resistance while keeping valid `SOH` values.
 - **`SOH>1` retention**: Keep early formation or noise points above `1.0` with explicit flags instead of silently clipping.
-- **No `SOH=0.80` crossing**: When observed cycles do not cross `SOH=0.80`, report extrapolated EoL strictly as a relative ranking proxy, not verified absolute cycle life.
+- **EoL evidence**: Without an observed crossing of the configured threshold, use EoL only for relative rankings. A raw crossing alone cannot verify absolute lifetime. Q3 uses a full-trajectory GPR estimate as the EoL reference.
 - **Strict truncation anti-leakage**: Reject fits if `is_test` cells contain post-truncation observations.
 - **Figure QA**: Check `outputs/*/figures/QA_NOTES.md` alongside exported `SVG`, `PDF`, `300 dpi PNG`, and `600 dpi TIFF` artifacts.

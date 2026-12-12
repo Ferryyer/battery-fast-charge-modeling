@@ -139,7 +139,7 @@ def _q1(pipeline: Any, directory: Path, data_source: str) -> None:
         x = np.array([float(row["cycle"]) for row in record.rows])
         y = np.array([float(row[column]) for row in record.rows])
         ax.plot(x, y, color=color, lw=1.4, label=label)
-    ax.axhline(pipeline.config.threshold, color="#222222", ls="--", lw=0.8, label="EoL 阈值（SOH=0.80）")
+    ax.axhline(pipeline.config.threshold, color="#222222", ls="--", lw=0.8, label=f"EoL 阈值（SOH={pipeline.config.threshold:g}）")
     ax.set(xlabel="循环次数", ylabel="健康状态 SOH", title="观测轨迹与寿命阈值")
     ax.legend(loc="lower left")
     _panel(ax, "a")
@@ -157,13 +157,16 @@ def _q1(pipeline: Any, directory: Path, data_source: str) -> None:
                 lo, hi = np.percentile(values, [25, 75]) if len(values) > 1 else (center, center)
                 ax.errorbar(index + offset, center, yerr=[[center - lo], [hi - center]], fmt=marker,
                             color=color, ms=3.2, capsize=2, lw=0.8, label=name if index == 0 else None)
-    ax.set_yscale("log")
+    if policies:
+        ax.set_yscale("log")
+        ax.legend(ncol=3, loc="upper left")
     ax.set_xticks(range(len(policies)))
     ax.set_xticklabels([_policy_label(policy) for policy in policies], rotation=32, ha="right")
-    ax.set(ylabel="外推 EoL（循环，对数坐标）", title="策略寿命的模型敏感性")
-    ax.legend(ncol=3, loc="upper left")
+    ax.set(ylabel="模型 EoL（循环）", title="策略寿命的模型敏感性")
     _panel(ax, "b")
-    fig.suptitle("Q1｜观测窗未触及失效阈值，寿命结论应以相对排序表述", fontsize=9, fontweight="bold")
+    diag = pipeline.eol_diagnostics()
+    fig.suptitle(f"Q1｜原始 SOH 向下越过阈值的电池数 {diag['n_raw_crossings']}/{diag['n_raw_eligible']}"
+                 "（排除插值点）与模型 EoL", fontsize=9, fontweight="bold")
     fig.tight_layout(rect=(0, 0, 1, 0.94))
     _save(fig, directory, "fig_q1_soh_and_eol", data_source)
 
@@ -201,15 +204,21 @@ def _q2(pipeline: Any, directory: Path, data_source: str) -> None:
         ax.text(value, bar.get_y() + bar.get_height() / 2, f" {value:.1f}", va="center", fontsize=6)
     _panel(ax, "b")
     test = pipeline.q2.get("group_test", {})
-    fig.suptitle(f"Q2｜控制批次差异后的参数效应（批次内置换检验 p={test.get('p_value', np.nan):.4f}）",
-                 fontsize=9, fontweight="bold")
+    p_value = test.get("p_value", np.nan)
+    test_label = f"批次内置换检验 p={p_value:.4f}" if np.isfinite(p_value) else "置换检验不可估计"
+    fig.suptitle(f"Q2｜模型效应与共线性（{test_label}）", fontsize=9, fontweight="bold")
     fig.tight_layout(rect=(0, 0, 1, 0.93))
     _save(fig, directory, "fig_q2_lme_and_vif", data_source)
 
 
 def _q3(pipeline: Any, directory: Path, data_source: str) -> None:
-    fig = plt.figure(figsize=(183 / 25.4, 178 / 25.4))
-    grid = fig.add_gridspec(4, 3, height_ratios=[1.05, 1, 1, 1], hspace=0.48, wspace=0.28)
+    observations = {str(m["battery_id"]): pipeline.records[str(m["battery_id"])]
+                    for m in pipeline.metrics if m["is_test"]}
+    ids = sorted(observations, key=lambda bid: (0, int(bid)) if bid.isdecimal() else (1, bid))
+    n_rows = (min(len(ids), 9) + 2) // 3
+    fig = plt.figure(figsize=(183 / 25.4, (58 + 40 * n_rows) / 25.4))
+    grid = fig.add_gridspec(1 + n_rows, 3, height_ratios=[1.05] + [1] * n_rows,
+                            hspace=0.72, wspace=0.30, top=1 - 0.48 / fig.get_figheight())
     ax = fig.add_subplot(grid[0, :])
     rows = pipeline.q3.get("validation", [])
     for method, (name, color, marker) in METHOD.items():
@@ -217,20 +226,19 @@ def _q3(pipeline: Any, directory: Path, data_source: str) -> None:
         if selected:
             ax.plot([row["window"] for row in selected], [row["rmse"] for row in selected],
                     color=color, marker=marker, ms=3.5, lw=1.2, label=name)
-    ax.set(xlabel="用于拟合的早期循环数 N", ylabel="151–200 循环预测 RMSE", title="截断验证：数据长度与轨迹预测误差")
-    ax.legend(ncol=3)
+    ax.set(xlabel="用于拟合的早期循环数 N", ylabel="SOH 预测 RMSE",
+           title=f"截断验证（第 N+1 至 {pipeline.config.validation_end} 循环）")
+    if rows:
+        ax.legend(ncol=3)
     _panel(ax, "a")
 
-    observations = {}
-    for metric in pipeline.metrics:
-        if metric["is_test"]:
-            observations[str(metric["battery_id"])] = pipeline.records[str(metric["battery_id"])]
     predictions = defaultdict(list)
     chosen = pipeline.q3.get("selected_method", "gpr")
     for row in pipeline.q3.get("test_predictions", []):
         if row["method"] == chosen:
             predictions[str(row["battery_id"])].append(row)
-    for panel_index, (battery_id, record) in enumerate(sorted(observations.items(), key=lambda item: int(item[0]))[:9]):
+    for panel_index, battery_id in enumerate(ids[:9]):
+        record = observations[battery_id]
         ax = fig.add_subplot(grid[1 + panel_index // 3, panel_index % 3])
         column = pipeline._soh_column(record.rows)
         x = np.array([float(row["cycle"]) for row in record.rows])
@@ -246,15 +254,19 @@ def _q3(pipeline: Any, directory: Path, data_source: str) -> None:
                 ax.fill_between(px, py - 1.96 * sd, py + 1.96 * sd, color=PALE, lw=0)
         ax.axvline(pipeline.config.validation_cut, color="#9CA3AF", ls=":", lw=0.6)
         ax.set_title(f"电池 {battery_id}", fontsize=7)
-        if panel_index // 3 == 2:
+        if panel_index + 3 >= min(len(ids), 9):
             ax.set_xlabel("循环次数")
         if panel_index % 3 == 0:
             ax.set_ylabel("SOH")
         if panel_index == 0:
             ax.legend(loc="best", fontsize=5.5)
         _panel(ax, chr(ord("b") + panel_index))
-    fig.suptitle(f"Q3｜截断验证选择 {METHOD[chosen][0]} 模型，并外推测试电池 151–200 循环",
-                 fontsize=9, fontweight="bold", y=0.995)
+    selection = "截断验证选择" if rows else "无有效验证，默认使用"
+    horizon = f"{pipeline.config.validation_cut + 1}–{pipeline.config.validation_end}"
+    forecast = f"测试电池第 {horizon} 循环预测" if predictions else "无可用测试预测"
+    if len(ids) > 9:
+        forecast += f"（展示前 9/{len(ids)} 块）"
+    fig.suptitle(f"Q3｜{selection} {METHOD[chosen][0]} 模型，{forecast}", fontsize=9, fontweight="bold", y=0.995)
     _save(fig, directory, "fig_q3_truncated_validation", data_source)
 
 
@@ -265,10 +277,10 @@ def _q4(pipeline: Any, directory: Path, data_source: str) -> None:
     for row in pipeline.metrics:
         if not np.isfinite(row.get("mean_chargetime", np.nan)):
             continue
-        c1 = row["c1"] if np.isfinite(row["c1"]) else row["c2"]
-        c2 = row["c2"] if np.isfinite(row["c2"]) else row["c1"]
-        q = row["q1"] / 100 if row["q1"] > 1 else row["q1"]
-        point = {"c1": c1, "q1": q, "c2": c2}
+        strategy = pipeline._normalise_strategy(row["c1"], row["q1"], row["c2"])
+        if strategy is None:
+            continue
+        point = dict(zip(("c1", "q1", "c2"), strategy))
         analytic.append(pipeline._time_model(point, 0))
         observed.append(row["mean_chargetime"])
     ax.scatter(analytic, observed, s=13, color=SIGNAL, alpha=0.75, edgecolor="white", linewidth=0.3)
@@ -277,8 +289,8 @@ def _q4(pipeline: Any, directory: Path, data_source: str) -> None:
         ax.plot([lo, hi], [lo, hi], color="#222222", ls="--", lw=0.7, label="未校准 y=x")
         offset = pipeline.q4.get("cv_offset_min", 0)
         ax.plot([lo, hi], [lo + offset, hi + offset], color=ACCENT, lw=1, label=f"校准偏移={offset:.2f} min")
+        ax.legend()
     ax.set(xlabel="CC 解析充电时间（min）", ylabel="实测充电时间（min）", title="充电时间校准")
-    ax.legend()
     _panel(ax, "a")
 
     ax = axes[1]
@@ -306,14 +318,13 @@ def _q4(pipeline: Any, directory: Path, data_source: str) -> None:
     rec = pipeline.q4.get("recommendation")
     if rec:
         ax.scatter(rec["charge_time_min"], rec["predicted_eol"], marker="*", s=100,
-                   color=ACCENT, edgecolor="#222222", linewidth=0.5, zorder=5, label="折中推荐")
-        ax.annotate(f"C1={rec['c1']:.2f}C\nQ1={rec['q1']:.0%}\nC2={rec['c2']:.2f}C",
-                    (rec["charge_time_min"], rec["predicted_eol"]), xytext=(7, 6),
-                    textcoords="offset points", fontsize=6)
+                   color=ACCENT, edgecolor="#222222", linewidth=0.5, zorder=5,
+                   label=f"折中推荐 C1={rec['c1']:.2f}C\nQ1={rec['q1']:.0%}  C2={rec['c2']:.2f}C")
     ax.set(xlabel="校准充电时间（min）", ylabel="代理模型预测 EoL（循环）", title="快充—寿命 Pareto 前沿")
-    ax.legend(loc="best")
+    if observed_time or pareto or rec:
+        ax.legend(loc="best")
     _panel(ax, "b")
-    fig.suptitle("Q4｜在观测策略可行域内权衡充电速度与代理寿命", fontsize=9, fontweight="bold")
+    fig.suptitle("Q4｜充电时间校准与代理寿命权衡", fontsize=9, fontweight="bold")
     fig.tight_layout(rect=(0, 0, 1, 0.94))
     _save(fig, directory, "fig_q4_calibration_and_pareto", data_source)
 
@@ -335,7 +346,8 @@ def export_nature_figures(pipeline: Any, directory: str | Path, data_source: str
         "- 导出：可编辑 SVG/PDF，300 dpi PNG，600 dpi TIFF。\n"
         "- 区间：LME 为正态近似 95% CI；GPR 阴影为均值 ±1.96 个预测标准差。\n"
         "- 完整定量源数据位于上一级输出目录的 CSV/JSON 文件。\n"
-        "- EoL 与 Q4 寿命均为外推/代理结果；无观测电池达到 SOH=0.80 时不得作绝对寿命承诺。\n"
+        f"- 模型 EoL 使用 SOH={pipeline.config.threshold:g}。原始 SOH 越过阈值不能单独验证绝对寿命。\n"
+        "- Q3 以完整轨迹的 GPR 拟合值计算 EoL 代理误差。Q4 使用代理寿命。\n"
     )
     (target / "QA_NOTES.md").write_text(notes, encoding="utf-8")
     return target
