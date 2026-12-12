@@ -7,11 +7,17 @@ import json
 from pathlib import Path
 
 from .demo import make_demo_data
-from .pipeline import BatteryPipeline, PipelineConfig
+from .pipeline import BatteryPipeline, PipelineConfig, soh_threshold
+
+
+def add_threshold_argument(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--threshold", type=soh_threshold, default=PipelineConfig.threshold,
+                        help="EoL SOH fraction in (0, 1] (default: %(default)s)")
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Run Q1-Q4 fast-charging battery modeling.")
+    add_threshold_argument(parser)
     parser.add_argument("--cycle-train", type=Path, help="cycle_train CSV/TSV/JSON/XLSX")
     parser.add_argument("--battery-summary", type=Path, help="battery_summary CSV/TSV/JSON/XLSX")
     parser.add_argument("--output-dir", type=Path, default=Path("outputs"))
@@ -28,7 +34,7 @@ def main(argv: list[str] | None = None) -> int:
         cycle_train, summary = args.cycle_train, args.battery_summary
     else:
         raise SystemExit("Provide --cycle-train and optionally --battery-summary, or use --demo.")
-    config = PipelineConfig(permutation_count=max(args.permutations, 1))
+    config = PipelineConfig(threshold=args.threshold, permutation_count=max(args.permutations, 1))
     source = "synthetic_demo" if args.demo else "user_provided"
     result_dir = BatteryPipeline(config).load(cycle_train, summary).export(args.output_dir, data_source=source)
     manifest = json.loads((result_dir / "manifest.json").read_text(encoding="utf-8"))

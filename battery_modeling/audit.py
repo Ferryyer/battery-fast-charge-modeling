@@ -9,6 +9,7 @@ from typing import Any
 
 import numpy as np
 
+from .cli import add_threshold_argument
 from .io import to_float, write_csv
 from .models import fit_all_curves, standardise
 from .pipeline import BatteryPipeline, PipelineConfig, _json_safe
@@ -18,31 +19,43 @@ def _check(check_id: str, status: str, value: Any, criterion: str, detail: str) 
     return {"check": check_id, "status": status, "value": value, "criterion": criterion, "detail": detail}
 
 
-def _gpr_coverage(pipeline: BatteryPipeline) -> tuple[float, int]:
-    covered, total = 0, 0
+def _gpr_coverage_by_battery(pipeline: BatteryPipeline) -> list[dict[str, Any]]:
+    output = []
     for metric in pipeline.metrics:
         if metric["is_test"] or metric["end_cycle"] < pipeline.config.validation_end:
             continue
         record = pipeline.records[str(metric["battery_id"])]
-        column = pipeline._soh_column(record.rows)
         train = [row for row in record.rows if to_float(row["cycle"]) <= pipeline.config.validation_cut]
+        column = pipeline._soh_column(train)
         x = np.array([to_float(row["cycle"]) for row in train])
         y = np.array([to_float(row[column]) for row in train])
-        fit = fit_all_curves(x, y).get("gpr")
+        fit = fit_all_curves(x, y, threshold=pipeline.config.threshold).get("gpr")
         if fit is None:
             continue
-        truth = {int(to_float(row["cycle"])): to_float(row[column]) for row in record.rows}
+        truth_column = pipeline._soh_column(record.rows)
+        truth = {int(to_float(row["cycle"])): to_float(row[truth_column]) for row in record.rows}
         future = np.arange(pipeline.config.validation_cut + 1, pipeline.config.validation_end + 1)
         mean, std = fit.predict_std(future)
         actual = np.array([truth.get(int(cycle), np.nan) for cycle in future])
         valid = np.isfinite(actual) & np.isfinite(mean) & np.isfinite(std)
-        covered += int(np.sum(np.abs(actual[valid] - mean[valid]) <= 1.96 * std[valid]))
-        total += int(np.sum(valid))
+        count = int(np.sum(valid))
+        if count:
+            covered = int(np.sum(np.abs(actual[valid] - mean[valid]) <= 1.96 * std[valid]))
+            output.append({"battery_id": metric["battery_id"], "coverage": covered / count,
+                           "n": count, "covered": covered})
+    return output
+
+
+def _pooled_coverage(rows: list[dict[str, Any]]) -> tuple[float, int]:
+    total = sum(row["n"] for row in rows)
+    covered = sum(row["covered"] for row in rows)
     return (covered / total if total else float("nan")), total
 
 
 def _leave_one_batch(pipeline: BatteryPipeline) -> tuple[float, dict[str, float]]:
-    rows = [row for row in pipeline.metrics if np.isfinite(to_float(row.get("eol_median")))]
+    rows = pipeline._q2_rows()
+    if len({str(row.get("batch", "unknown")) for row in rows}) < 3:
+        return float("nan"), {}
     X, _ = pipeline._q2_design(rows)
     Xs, _, _ = standardise(X)
     design = np.column_stack([np.ones(len(rows)), Xs])
@@ -73,7 +86,7 @@ def run_adversarial_audit(pipeline: BatteryPipeline) -> list[dict[str, Any]]:
     )
     checks.append(_check("leakage_test_future_rows", "PASS" if future_test_rows == 0 else "FAIL",
                          int(future_test_rows), "= 0", "测试电池不得含截断点后的观测。"))
-    valid_train = all(row["end_cycle"] >= pipeline.config.validation_end for row in train_metrics)
+    valid_train = bool(train_metrics) and all(row["end_cycle"] >= pipeline.config.validation_end for row in train_metrics)
     checks.append(_check("validation_train_horizon", "PASS" if valid_train else "FAIL",
                          len(train_metrics), f"所有训练电池 ≥ {pipeline.config.validation_end} 循环",
                          "截断验证必须拥有独立的未来真值。"))
@@ -81,33 +94,40 @@ def run_adversarial_audit(pipeline: BatteryPipeline) -> list[dict[str, Any]]:
     batches = sorted({str(row.get("batch", "unknown")) for row in pipeline.metrics})
     checks.append(_check("batch_alias_and_levels", "PASS" if len(batches) > 1 and "unknown" not in batches else "FAIL",
                          len(batches), "> 1 且无 unknown", f"识别批次：{', '.join(batches)}。"))
-    q2_rows = [row for row in pipeline.metrics if np.isfinite(to_float(row.get("eol_median")))]
+    q2_rows = pipeline._q2_rows()
     q2_target = np.array([row["eol_median"] for row in q2_rows])
     first = pipeline._permutation_group_test(q2_rows, q2_target)
     second = pipeline._permutation_group_test(q2_rows, q2_target)
-    checks.append(_check("permutation_repeatability", "PASS" if first == second else "FAIL",
+    repeatability = "PASS" if first == second else "FAIL"
+    if not np.isfinite(first.get("p_value", np.nan)):
+        repeatability = "WARN"
+    checks.append(_check("permutation_repeatability", repeatability,
                          first.get("p_value"), "同一输入重复运行完全一致", "使用局部固定随机种子。"))
 
-    coverage, n_coverage = _gpr_coverage(pipeline)
+    coverage, n_coverage = _pooled_coverage(_gpr_coverage_by_battery(pipeline))
     coverage_status = "PASS" if 0.85 <= coverage <= 0.99 else "WARN"
     checks.append(_check("gpr_95pct_coverage", coverage_status, coverage, "0.85–0.99",
-                         f"基于 {n_coverage} 个 151–200 循环真值点；过低为欠覆盖，过高为过度保守。"))
+                         f"第 {pipeline.config.validation_cut + 1}–{pipeline.config.validation_end} 循环共 "
+                         f"{n_coverage} 个真值点。过低为欠覆盖，过高为过度保守。"))
 
     max_change, batch_changes = _leave_one_batch(pipeline)
     stability_status = "PASS" if max_change <= 2 else "WARN"
     checks.append(_check("leave_one_batch_lme", stability_status, max_change, "最大相对变化 ≤ 2",
                          "各批次：" + json.dumps(batch_changes, ensure_ascii=False)))
 
-    finite_spread = [row["eol_spread"] for row in pipeline.metrics if np.isfinite(row["eol_spread"])]
-    high_spread = sum(value > pipeline.config.spread_warning for value in finite_spread)
-    checks.append(_check("eol_model_spread", "PASS" if high_spread / max(len(finite_spread), 1) <= 0.2 else "WARN",
-                         high_spread, f"警示电池占比 ≤ 20%（阈值 {pipeline.config.spread_warning:.0%}）",
-                         f"{high_spread}/{len(finite_spread)} 块电池超过三模型 spread 阈值。"))
+    diagnostics = pipeline.eol_diagnostics()
+    high_spread = diagnostics["n_high_spreads"]
+    complete = diagnostics["n_complete_spreads"]
+    spread_ok = complete == len(pipeline.metrics) and complete > 0 and high_spread / complete <= 0.2
+    checks.append(_check("eol_model_spread", "PASS" if spread_ok else "WARN",
+                         high_spread, f"三模型均可估计且警示比例 ≤ 20%（阈值 {pipeline.config.spread_warning * 100:g}%）",
+                         f"共 {len(pipeline.metrics)} 块，三模型结果完整 {complete} 块，超阈值 {high_spread} 块。"))
 
-    observed_crossings = sum(row["end_soh"] <= pipeline.config.threshold for row in pipeline.metrics)
-    checks.append(_check("observed_eol_crossings", "PASS" if observed_crossings else "WARN",
-                         observed_crossings, "> 0 才能验证绝对 EoL",
-                         "若为 0，EoL 只能作为相对排序和代理量。"))
+    crossings = diagnostics["n_raw_crossings"]
+    checks.append(_check("observed_eol_crossings", "PASS" if crossings else "WARN",
+                         crossings, f"原始 SOH 从高于 {pipeline.config.threshold:g} 降至阈值或以下的电池数 > 0",
+                         f"至少有两次原始观测的电池共 {diagnostics['n_raw_eligible']} 块。"
+                         "每块至多计一次，排除插值点。越过阈值不能单独验证绝对寿命。"))
 
     truncation = pipeline.sensitivity_soh_truncation()
     large_shift = [row for row in truncation if np.isfinite(row["delta_pct"]) and abs(row["delta_pct"]) > 5]
@@ -156,14 +176,14 @@ def write_audit_report(output_dir: str | Path, checks: list[dict[str, Any]]) -> 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run adversarial checks against Q1-Q4 conclusions.")
+    add_threshold_argument(parser)
     parser.add_argument("--cycle-train", type=Path, required=True)
     parser.add_argument("--battery-summary", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, default=Path("outputs/audit"))
     parser.add_argument("--permutations", type=int, default=1000)
     args = parser.parse_args(argv)
-    pipeline = BatteryPipeline(PipelineConfig(permutation_count=max(1, args.permutations))).load(
-        args.cycle_train, args.battery_summary
-    )
+    config = PipelineConfig(threshold=args.threshold, permutation_count=max(1, args.permutations))
+    pipeline = BatteryPipeline(config).load(args.cycle_train, args.battery_summary)
     checks = run_adversarial_audit(pipeline)
     write_audit_report(args.output_dir, checks)
     print(json.dumps({row["check"]: row["status"] for row in checks}, ensure_ascii=False, indent=2))

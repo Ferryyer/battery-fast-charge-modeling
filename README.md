@@ -57,6 +57,30 @@ python3 -m battery_modeling.cli --demo --output-dir outputs/demo --permutations 
 
 所有演示图片都会标注“合成数据演示｜不可作为竞赛结论”。
 
+### 调整寿命阈值 / EoL threshold
+
+```sh
+battery-model --demo --threshold 0.90 --output-dir outputs/demo-090 --permutations 200
+```
+
+`--threshold` 取 SOH 比例，默认为 `0.80`。建模、审计和补充图使用同一阈值时，请分别给
+`battery-model`、`battery-audit` 和 `python -m battery_modeling.additional_figures` 传入相同的值。
+Python 接口为 `PipelineConfig(threshold=0.90)`。这个选项不改变充电策略的 SOC 上限。
+
+Use the same SOH fraction in (0, 1] for modeling, auditing and supplementary figures.
+For runs made with a custom threshold before this fix, recompute the results. Earlier fits
+used 0.80 even when the plot showed a different threshold.
+
+在 `manifest.json` 的 `q1.eol_diagnostics` 及补充图的 `FIGURE_CONTRACT_AND_QA.json` 中核对以下计数。
+
+- `n_raw_crossings / n_raw_eligible` 统计至少有两次有效原始 SOH 观测的电池。相邻有效点从阈值以上降到阈值或以下，每块计一次，排除插值点。初始值就在阈值以下不算一次下穿。
+- `n_high_spreads / n_complete_spreads` 统计线性、幂律、GPR 均有有限 EoL 且中位数为正的电池。极差除以中位数超过警示值才计入分子，模型不全时 `eol_spread` 为缺失值。
+- Q3 的轨迹误差评估第 N+1 循环至验证终点。EoL 代理误差以完整轨迹的 GPR 估计为参考。GPR 区间覆盖率按有效观测点汇总。
+
+Raw downcrossings count each eligible cell once, excluding interpolated observations.
+The spread denominator requires three finite model estimates and a positive median.
+Neither a raw crossing nor agreement with a fitted curve establishes physical lifetime.
+
 ### 中文图表字体 / Chinese figure labels
 
 导出前请安装含中文的字体，例如苹方、微软雅黑、思源黑体或文泉驿微米黑。Debian 和 Ubuntu 可安装 `fonts-wqy-microhei`。重新启动 Python 后再导图，在 `figures/QA_NOTES.md` 核对所用字体。缺字会影响坐标、图例和合成数据声明。
@@ -130,7 +154,7 @@ python3 -m unittest discover -s tests -v
 - 电池 1 第 12 循环仅在该记录实际存在时按约定使用相邻循环插值；
 - `IR=0` 视为缺失，但保留对应 SOH；
 - `SOH>1` 不会被直接截断，而是保留形成期或测量噪声标记；
-- 若观测窗口没有真实 `SOH=0.80` 交叉点，EoL 只能作为相对排序与代理量，不能声称已验证绝对寿命；
+- 旧版模型固定使用 `SOH=0.80`。此前设置过其他阈值的分析请重新运行。缺少实测交叉点时，EoL 只能作为相对排序与代理量；
 - 测试电池若包含截断点之后的观测，管线会拒绝执行可能造成数据泄漏的拟合。
 
 ## 项目结构

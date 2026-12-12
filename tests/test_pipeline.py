@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
@@ -31,6 +32,11 @@ class PipelineSmokeTest(unittest.TestCase):
             self.assertTrue((output / "q4_sobol.csv").exists())
             self.assertTrue((output / "q4_recommendation.json").exists())
             self.assertTrue((output / "figures" / "fig_q4_calibration_and_pareto.svg").exists())
+            manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+            diagnostics = manifest["q1"]["eol_diagnostics"]
+            self.assertEqual(diagnostics["n_raw_crossings"], 0)
+            self.assertEqual(diagnostics["n_complete_spreads"], 49)
+            self.assertEqual(diagnostics["n_high_spreads"], 2)
             figures = output / "figures"
             self.assertIn("绘图字体", (figures / "QA_NOTES.md").read_text(encoding="utf-8"))
             svgs = list(figures.glob("*.svg"))

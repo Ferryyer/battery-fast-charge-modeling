@@ -28,6 +28,13 @@ from .io import canonicalise_row, read_table, to_bool, to_float, write_csv
 from .models import CurveFit, elastic_net_coordinate_descent, fit_all_curves, ridge_fit, standardise
 
 
+def soh_threshold(value: float | str) -> float:
+    threshold = float(value)
+    if not 0 < threshold <= 1:
+        raise ValueError("EoL threshold must be an SOH fraction in (0, 1]")
+    return threshold
+
+
 @dataclass
 class PipelineConfig:
     threshold: float = 0.8
@@ -41,6 +48,9 @@ class PipelineConfig:
     permutation_count: int = 1000
     random_seed: int = 20260904
     spread_warning: float = 0.20
+
+    def __post_init__(self) -> None:
+        self.threshold = soh_threshold(self.threshold)
 
 
 @dataclass
@@ -229,7 +239,7 @@ class BatteryPipeline:
             x = np.array([_num(row, "cycle") for row in rows], dtype=float)
             y = np.array([_num(row, column) for row in rows], dtype=float)
             valid = np.isfinite(x) & np.isfinite(y)
-            fits = fit_all_curves(x[valid], y[valid])
+            fits = fit_all_curves(x[valid], y[valid], threshold=self.config.threshold)
             self.curve_fits[bid] = fits
             meta = metadata.get(bid, {})
             if not meta:
@@ -237,7 +247,9 @@ class BatteryPipeline:
             eol_values = {f"eol_{name}": fit.eol for name, fit in fits.items()}
             finite_eols = np.array([v for v in eol_values.values() if np.isfinite(v)], dtype=float)
             eol_median = float(np.median(finite_eols)) if len(finite_eols) else float("nan")
-            eol_spread = float((np.max(finite_eols) - np.min(finite_eols)) / eol_median) if len(finite_eols) and eol_median > 0 else float("nan")
+            # One finite model alone would misleadingly suggest perfect agreement.
+            eol_spread = (float(np.ptp(finite_eols) / eol_median)
+                          if len(finite_eols) == 3 and eol_median > 0 else float("nan"))
             first_n = valid & (x <= self.config.validation_cut)
             first_x, first_y = x[first_n], y[first_n]
             late = valid & (x >= self.config.validation_cut - 20)
@@ -269,6 +281,25 @@ class BatteryPipeline:
             row.update(eol_values)
             self.metrics.append(row)
         return self.metrics
+
+    def eol_diagnostics(self) -> dict[str, float | int]:
+        """Count raw downward crossings once per cell, independently of fitted lifetimes."""
+        if not self.metrics:
+            self.build_metrics()
+        threshold = self.config.threshold
+        eligible = crossings = 0
+        for record in self.records.values():
+            raw = [row["soh"] for row in record.rows
+                   if not row.get("official_cycle_12_interpolated") and np.isfinite(row["soh"])]
+            if len(raw) >= 2:
+                eligible += 1
+                crossings += any(a > threshold >= b for a, b in zip(raw, raw[1:]))
+        spread = [row["eol_spread"] for row in self.metrics if np.isfinite(row["eol_spread"])]
+        return {
+            "threshold": threshold, "n_raw_eligible": eligible, "n_raw_crossings": crossings,
+            "spread_warning": self.config.spread_warning, "n_complete_spreads": len(spread),
+            "n_high_spreads": sum(value > self.config.spread_warning for value in spread),
+        }
 
     @staticmethod
     def _monotonic_violation(rows: list[dict[str, Any]], column: str) -> float:
@@ -392,15 +423,18 @@ class BatteryPipeline:
                 "sigma_e": sigma_e, "sigma_batch": sigma_b, "converged": bool(result.success),
                 "method": "random-intercept ML/GLS", "optimizer_message": str(result.message)}
 
+    def _q2_rows(self) -> list[dict[str, Any]]:
+        return [r for r in self.metrics if np.isfinite(to_float(r.get("eol_median")))
+                and self._normalise_strategy(r.get("c1"), r.get("q1"), r.get("c2")) is not None]
+
     def run_q2(self) -> dict[str, Any]:
         if not self.metrics:
             self.build_metrics()
-        finite_eol_rows = [r for r in self.metrics if np.isfinite(to_float(r.get("eol_median")))]
-        rows = [r for r in finite_eol_rows
-                if self._normalise_strategy(r.get("c1"), r.get("q1"), r.get("c2")) is not None]
+        n_finite = sum(math.isfinite(to_float(r.get("eol_median"))) for r in self.metrics)
+        rows = self._q2_rows()
         if len(rows) < 4:
             self.q2 = {"status": "insufficient_strategy_covariates", "effects": [], "vif": [],
-                       "n": len(rows), "n_excluded_missing_strategy": len(finite_eol_rows) - len(rows)}
+                       "n": len(rows), "n_excluded_missing_strategy": n_finite - len(rows)}
             return self.q2
         X, names = self._q2_design(rows)
         y = np.array([to_float(r["eol_median"]) for r in rows])
@@ -443,7 +477,7 @@ class BatteryPipeline:
         group_test = self._permutation_group_test(rows, y)
         elastic = elastic_net_coordinate_descent(Xs, y, alpha=0.05, l1_ratio=0.5)
         self.q2 = {"status": "ok", "n": len(rows), "feature_names": names,
-                   "n_excluded_missing_strategy": len(finite_eol_rows) - len(rows),
+                   "n_excluded_missing_strategy": n_finite - len(rows),
                    "vif": vif, "effects": effects, "elastic_net_std_coefficients": dict(zip(names, map(float, elastic))),
                    "group_test": group_test, "lme": {"random_intercept_group": "batch", "batch_levels": unique_batches,
                            "rmse": float(np.sqrt(np.mean(residual**2))), "converged": lme_fit["converged"],
@@ -499,7 +533,7 @@ class BatteryPipeline:
         column = self._soh_column(rows)
         x = np.array([_num(r, "cycle") for r in rows])
         y = np.array([_num(r, column) for r in rows])
-        fits = fit_all_curves(x, y)
+        fits = fit_all_curves(x, y, threshold=self.config.threshold)
         fit = fits.get(method)
         if fit is None:
             return np.full(end - cut, np.nan), float("nan")
@@ -520,7 +554,7 @@ class BatteryPipeline:
                 column = self._soh_column(rows)
                 x = np.array([_num(r, "cycle") for r in rows])
                 y = np.array([_num(r, column) for r in rows])
-                fit_cache[key] = fit_all_curves(x, y)
+                fit_cache[key] = fit_all_curves(x, y, threshold=self.config.threshold)
             return fit_cache[key]
 
         validation_rows = []
@@ -542,8 +576,7 @@ class BatteryPipeline:
                     valid = np.isfinite(actual) & np.isfinite(pred)
                     if np.any(valid):
                         actual_all.extend(actual[valid]); predicted_all.extend(pred[valid])
-                    # Full-trajectory EoL is a proxy truth because no observed
-                    # battery reaches 80%; it is reported separately.
+                    # Compare against a full-trajectory GPR fit, even if raw SOH crossed the threshold.
                     full_fit = self.curve_fits.get(record.battery_id, {}).get("gpr")
                     if full_fit is not None and np.isfinite(eol_from_cut) and np.isfinite(full_fit.eol):
                         eol_errors.append(eol_from_cut - full_fit.eol)
@@ -600,7 +633,8 @@ class BatteryPipeline:
         self.q3 = {"status": "ok", "validation": validation_rows, "selected_method": selected_method,
                    "selected_window": selected_window, "selected_validation": best,
                    "test_predictions": test_predictions, "early_feature_eol_predictions": severson_predictions,
-                   "note": "EoL validation is indirect because no observed trajectory reaches SOH=0.80; full-trajectory EoL is used as a proxy truth."}
+                   "note": f"EoL errors use full-trajectory GPR at SOH={self.config.threshold:g} as a proxy. "
+                           "They do not validate absolute lifetime."}
         return self.q3
 
     def _strategy_points(self) -> list[dict[str, Any]]:
@@ -800,7 +834,7 @@ class BatteryPipeline:
             x = np.array([_num(row, "cycle") for row in record.rows])
             y = np.minimum(np.array([_num(row, column) for row in record.rows]), 1.0)
             valid = np.isfinite(x) & np.isfinite(y)
-            fits = fit_all_curves(x[valid], y[valid])
+            fits = fit_all_curves(x[valid], y[valid], threshold=self.config.threshold)
             eols = [fit.eol for fit in fits.values() if np.isfinite(fit.eol)]
             truncated = float(np.median(eols)) if eols else float("nan")
             original = to_float(metric_by_id[battery_id].get("eol_median"))
@@ -843,7 +877,9 @@ class BatteryPipeline:
         write_csv(output / "sensitivity_soh_truncation.csv", self.sensitivity_soh_truncation())
         (output / "q4_recommendation.json").write_text(json.dumps(_json_safe(self.q4.get("recommendation")), ensure_ascii=False, indent=2), encoding="utf-8")
         manifest = {"data_source": data_source, "synthetic_demo": data_source == "synthetic_demo",
-                    "config": _json_safe(self.config.__dict__), "q1": {"n_batteries": len(self.metrics), "n_policies": len(self.q1.get("policy_summary", []))},
+                    "config": _json_safe(self.config.__dict__),
+                    "q1": {"n_batteries": len(self.metrics), "n_policies": len(self.q1.get("policy_summary", [])),
+                           "eol_diagnostics": self.eol_diagnostics()},
                     "q2": {"status": self.q2.get("status")}, "q3": {"selected_method": self.q3.get("selected_method"), "selected_window": self.q3.get("selected_window")},
                     "q4": {"status": self.q4.get("status"), "n_pareto": len(self.q4.get("pareto", []))}}
         (output / "manifest.json").write_text(json.dumps(_json_safe(manifest), ensure_ascii=False, indent=2), encoding="utf-8")
