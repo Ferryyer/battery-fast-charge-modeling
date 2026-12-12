@@ -22,12 +22,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--battery-summary", type=Path, help="battery_summary CSV/TSV/JSON/XLSX")
     parser.add_argument("--output-dir", type=Path, default=Path("outputs"))
     parser.add_argument("--demo", action="store_true", help="run a deterministic synthetic smoke dataset")
+    parser.add_argument("--check-input", action="store_true",
+                        help="validate and print split counts without fitting or writing outputs")
     parser.add_argument("--permutations", type=int, default=1000)
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.demo and (args.cycle_train or args.battery_summary):
+        parser.error("--demo cannot be combined with input tables")
     if args.demo:
         cycle_train, summary = make_demo_data()
     elif args.cycle_train:
@@ -36,7 +41,14 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("Provide --cycle-train and optionally --battery-summary, or use --demo.")
     config = PipelineConfig(threshold=args.threshold, permutation_count=max(args.permutations, 1))
     source = "synthetic_demo" if args.demo else "user_provided"
-    result_dir = BatteryPipeline(config).load(cycle_train, summary).export(args.output_dir, data_source=source)
+    try:
+        pipeline = BatteryPipeline(config).load(cycle_train, summary)
+    except (ValueError, OSError) as exc:
+        parser.error(str(exc))
+    if args.check_input:
+        print(json.dumps({"data_source": source, **pipeline.input_summary()}, ensure_ascii=False, indent=2))
+        return 0
+    result_dir = pipeline.export(args.output_dir, data_source=source)
     manifest = json.loads((result_dir / "manifest.json").read_text(encoding="utf-8"))
     print(json.dumps({"output_dir": str(result_dir), **manifest}, ensure_ascii=False, indent=2))
     return 0

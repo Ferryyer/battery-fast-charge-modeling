@@ -24,7 +24,7 @@ from scipy import stats
 from scipy.optimize import minimize
 from scipy.spatial import ConvexHull
 
-from .io import canonicalise_row, read_table, to_bool, to_float, write_csv
+from .io import canonicalise_row, read_table, to_float, write_csv
 from .models import CurveFit, elastic_net_coordinate_descent, fit_all_curves, ridge_fit, standardise
 
 
@@ -104,7 +104,13 @@ def _json_safe(value: Any) -> Any:
 class BatteryPipeline:
     def __init__(self, config: PipelineConfig | None = None):
         self.config = config or PipelineConfig()
+        self._clear_data()
+
+    def _clear_data(self) -> None:
         self.rng = np.random.default_rng(self.config.random_seed)
+        self._life_surrogate = None
+        self._skipped_rows = 0
+        self._unused_summary_rows = 0
         self.cycles: list[dict[str, Any]] = []
         self.summary: list[dict[str, Any]] = []
         self.records: dict[str, BatteryRecord] = {}
@@ -117,13 +123,22 @@ class BatteryPipeline:
 
     def load(self, cycle_train: str | Path | list[dict[str, Any]],
              battery_summary: str | Path | list[dict[str, Any]] | None = None) -> "BatteryPipeline":
-        self.cycles = (read_table(cycle_train) if isinstance(cycle_train, (str, Path))
-                       else [canonicalise_row(dict(r)) for r in cycle_train])
-        self.summary = (read_table(battery_summary) if isinstance(battery_summary, (str, Path))
-                        else [canonicalise_row(dict(r)) for r in battery_summary]) if battery_summary is not None else []
-        self._merge_metadata()
-        self._preprocess()
-        self._validate_input()
+        """Replace the current dataset. Failed loads leave no fitted or partial data."""
+        self._clear_data()
+        try:
+            self.cycles = (read_table(cycle_train) if isinstance(cycle_train, (str, Path))
+                           else [canonicalise_row(r) for r in cycle_train])
+            if battery_summary is not None:
+                self.summary = (read_table(battery_summary) if isinstance(battery_summary, (str, Path))
+                                else [canonicalise_row(r) for r in battery_summary])
+            supplied_ids = [meta.get("battery_id") for meta in self.summary]
+            self._merge_metadata()
+            self._preprocess()
+            self._validate_input()
+            self._unused_summary_rows = sum(bid not in self.records for bid in supplied_ids)
+        except Exception:
+            self._clear_data()
+            raise
         return self
 
     def _validate_input(self) -> None:
@@ -133,16 +148,24 @@ class BatteryPipeline:
         no_soh = []
         leaking_test = []
         for battery_id, record in self.records.items():
-            cycles = [int(_num(row, "cycle")) for row in record.rows]
+            cycles = [row["cycle"] for row in record.rows]
+            if any(not cycle.is_integer() for cycle in cycles):
+                raise ValueError(f"cycle numbers must be integers for battery {battery_id}")
             if len(cycles) != len(set(cycles)):
                 duplicates.append(battery_id)
-            valid_soh = sum(np.isfinite(_num(row, "soh")) or np.isfinite(_num(row, "soh_smooth"))
-                            for row in record.rows)
-            if valid_soh < 3:
+            column = self._soh_column(record.rows)
+            observed = [row["cycle"] for row in record.rows if np.isfinite(row[column])]
+            if len(observed) < 3:
                 no_soh.append(battery_id)
-            explicit_test = [row.get("is_test") for row in record.rows if row.get("is_test") not in (None, "")]
-            if explicit_test and to_bool(explicit_test[0]) and max(cycles) > self.config.validation_cut:
+                continue
+            # A single resolved label drives validation, metrics and trajectory export.
+            record.metadata["split_inferred"] = "is_test" not in record.metadata
+            is_test = record.metadata.get("is_test", max(observed) <= self.config.validation_cut)
+            if is_test and max(cycles) > self.config.validation_cut:
                 leaking_test.append(battery_id)
+            record.metadata["is_test"] = is_test
+            for row in record.rows:
+                row["is_test"] = is_test
         if duplicates:
             raise ValueError(f"duplicate cycle numbers found for batteries: {', '.join(duplicates[:8])}")
         if no_soh:
@@ -153,24 +176,53 @@ class BatteryPipeline:
                 f"{', '.join(leaking_test[:8])}; refusing a leakage-prone fit"
             )
 
+    def input_summary(self) -> dict[str, int]:
+        """Describe the split without fitting, exporting, or printing cell identifiers."""
+        if not self.records:
+            raise ValueError("load a valid cycle table before checking the split")
+        cells = [record.metadata for record in self.records.values()]
+        n_test = sum(cell["is_test"] for cell in cells)
+        return {
+            "validation_cut": self.config.validation_cut,
+            "cycle_rows": len(self.cycles),
+            "skipped_cycle_rows": self._skipped_rows,
+            "unused_summary_rows": self._unused_summary_rows,
+            "n_batteries": len(cells),
+            "n_train": len(cells) - n_test,
+            "n_test": n_test,
+            "n_inferred_train": sum(cell["split_inferred"] and not cell["is_test"] for cell in cells),
+            "n_inferred_test": sum(cell["split_inferred"] and cell["is_test"] for cell in cells),
+        }
+
     def _merge_metadata(self) -> None:
-        summary_by_id = {str(row.get("battery_id")): row for row in self.summary
-                         if row.get("battery_id") not in (None, "")}
+        by_id = {}
+        for meta in self.summary:
+            bid = meta.get("battery_id")
+            if not bid:
+                continue
+            if bid in by_id:
+                raise ValueError(f"duplicate battery_id in battery_summary: {bid}")
+            by_id[bid] = meta
+
+        # Resolve the split across both tables before filling any missing fields.
         for row in self.cycles:
-            bid = str(row.get("battery_id", ""))
-            metadata = summary_by_id.get(bid, {})
-            for key, value in metadata.items():
-                if key not in row or row.get(key) in (None, ""):
-                    row[key] = value
-        if not self.summary:
-            inferred: dict[str, dict[str, Any]] = {}
-            for row in self.cycles:
-                bid = str(row.get("battery_id", ""))
-                inferred.setdefault(bid, {"battery_id": bid})
-                for key in ("policy", "batch", "c1", "q1", "c2", "is_test"):
-                    if row.get(key) not in (None, ""):
-                        inferred[bid][key] = row[key]
-            self.summary = list(inferred.values())
+            bid = row.get("battery_id")
+            if not bid:
+                continue
+            meta = by_id.setdefault(bid, {"battery_id": bid})
+            if "is_test" in row:
+                if "is_test" in meta and row["is_test"] != meta["is_test"]:
+                    raise ValueError(f"conflicting is_test labels for battery {bid}")
+                meta["is_test"] = row["is_test"]
+            for key in ("policy", "batch", "c1", "q1", "c2"):
+                if key in row:
+                    meta.setdefault(key, row[key])
+        self.summary = list(by_id.values())
+        for row in self.cycles:
+            meta = by_id.get(row.get("battery_id"), {})
+            for key in ("policy", "batch", "c1", "q1", "c2"):
+                if key in meta:
+                    row.setdefault(key, meta[key])
 
     def _preprocess(self) -> None:
         grouped: dict[str, list[dict[str, Any]]] = {}
@@ -195,6 +247,7 @@ class BatteryPipeline:
             row["soh_gt1_flag"] = bool(np.isfinite(row["soh"]) and row["soh"] > 1.0)
             row["soh_smooth_gt1_flag"] = bool(np.isfinite(row["soh_smooth"]) and row["soh_smooth"] > 1.0)
             grouped.setdefault(bid, []).append(row)
+        metadata = {row["battery_id"]: row for row in self.summary}
         for bid, rows in grouped.items():
             rows.sort(key=_sort_key)
             # Officially remove battery 1 cycle 12, but retain it as an
@@ -213,26 +266,30 @@ class BatteryPipeline:
                                 row[key] = float(np.mean(values))
                         row["official_cycle_12_interpolated"] = True
                         break
-            self.records[bid] = BatteryRecord(bid, rows)
-        self.cycles = [row for record in self.records.values() for row in record.rows]
+            self.records[bid] = BatteryRecord(bid, rows, metadata[bid])
+        retained = [row for record in self.records.values() for row in record.rows]
+        self._skipped_rows = len(self.cycles) - len(retained)
+        self.cycles = retained
 
     def _soh_column(self, rows: list[dict[str, Any]]) -> str:
         raw = np.array([_num(row, "soh") for row in rows])
         smooth = np.array([_num(row, "soh_smooth") for row in rows])
         valid_smooth = np.isfinite(smooth)
-        if np.sum(valid_smooth) < 3:
+        overlap = valid_smooth & np.isfinite(raw)
+        if np.sum(valid_smooth) < 3 or not np.any(overlap):
             return "soh"
         smooth_diff = np.diff(smooth[valid_smooth])
         violation = float(np.mean(smooth_diff > 1e-6)) if len(smooth_diff) else 1.0
-        deviation = float(np.nanmean(np.abs(smooth[valid_smooth] - raw[valid_smooth])))
+        deviation = float(np.mean(np.abs(smooth[overlap] - raw[overlap])))
         # The scheme declares smooth SOH as the main口径 only after checking
         # monotonicity and closeness; raw SOH remains a robustness column.
         return "soh_smooth" if violation <= 0.15 and deviation <= 0.03 else "soh"
 
     def build_metrics(self) -> list[dict[str, Any]]:
+        if not self.records:
+            raise ValueError("load a valid cycle table before fitting")
         self.metrics = []
         self.curve_fits = {}
-        metadata = {str(row.get("battery_id")): row for row in self.summary}
         for bid, record in sorted(self.records.items()):
             rows = record.rows
             column = self._soh_column(rows)
@@ -241,9 +298,7 @@ class BatteryPipeline:
             valid = np.isfinite(x) & np.isfinite(y)
             fits = fit_all_curves(x[valid], y[valid], threshold=self.config.threshold)
             self.curve_fits[bid] = fits
-            meta = metadata.get(bid, {})
-            if not meta:
-                meta = next((row for row in rows if row.get("battery_id") == bid), {})
+            meta = record.metadata
             eol_values = {f"eol_{name}": fit.eol for name, fit in fits.items()}
             finite_eols = np.array([v for v in eol_values.values() if np.isfinite(v)], dtype=float)
             eol_median = float(np.median(finite_eols)) if len(finite_eols) else float("nan")
@@ -254,15 +309,12 @@ class BatteryPipeline:
             first_x, first_y = x[first_n], y[first_n]
             late = valid & (x >= self.config.validation_cut - 20)
             end_cycle = float(np.max(x[valid])) if np.any(valid) else float("nan")
-            explicit_test = meta.get("is_test")
-            is_test = (to_bool(explicit_test) if explicit_test not in (None, "")
-                       else end_cycle <= self.config.validation_cut)
             row = {
                 "battery_id": bid,
                 "policy": meta.get("policy", "unknown"),
                 "batch": meta.get("batch", "unknown"),
                 "c1": _num(meta, "c1"), "q1": _num(meta, "q1"), "c2": _num(meta, "c2"),
-                "is_test": is_test,
+                "is_test": meta["is_test"],
                 "soh_column_main": column,
                 "n_cycles": int(np.sum(valid)),
                 "end_cycle": end_cycle,
@@ -791,9 +843,9 @@ class BatteryPipeline:
         A six-dimensional Sobol sequence supplies independent A/B matrices;
         Jansen estimators are used because they are stable for small samples.
         """
-        if not hasattr(self, "_life_surrogate"):
+        if not self.q4:
             self.run_q4()
-        surrogate = getattr(self, "_life_surrogate", None)
+        surrogate = self._life_surrogate
         if surrogate is None or n_base < 2:
             return []
         from scipy.stats import qmc
@@ -860,11 +912,12 @@ class BatteryPipeline:
         write_csv(output / "q1_weibull.csv", self.q1.get("weibull", []))
         trajectories = []
         for battery_id, record in self.records.items():
+            column = self._soh_column(record.rows)
             for row in record.rows:
                 trajectories.append({"battery_id": battery_id, "policy": row.get("policy", ""),
-                                     "is_test": to_bool(row.get("is_test")), "cycle": row.get("cycle"),
+                                     "is_test": record.metadata["is_test"], "cycle": row.get("cycle"),
                                      "soh": row.get("soh"), "soh_smooth": row.get("soh_smooth"),
-                                     "soh_main": row.get(self._soh_column(record.rows))})
+                                     "soh_main": row.get(column)})
         write_csv(output / "q1_soh_trajectories.csv", trajectories)
         write_csv(output / "q2_effects.csv", self.q2.get("effects", []))
         write_csv(output / "q2_vif.csv", self.q2.get("vif", []))

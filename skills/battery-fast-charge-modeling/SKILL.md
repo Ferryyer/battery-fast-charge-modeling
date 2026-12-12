@@ -38,6 +38,13 @@ All generated figures carry a synthetic-demo watermark and must never be cited a
 
 ### 2. Modeling User Cycle & Policy Data
 
+Start with a read-only split check. Review inferred train/test counts, skipped cycles and
+unmatched summary rows before fitting. Resolve conflicting labels in the input tables.
+
+```sh
+battery-model --cycle-train cycle_train.csv --battery-summary battery_summary.csv --check-input
+```
+
 Provide per-cycle aging curves and per-cell charging policy metadata (`CSV`, `TSV`, `JSON`, or `XLSX`):
 
 ```sh
