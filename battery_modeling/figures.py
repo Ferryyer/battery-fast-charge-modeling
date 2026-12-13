@@ -226,33 +226,42 @@ def _q3(pipeline: Any, directory: Path, data_source: str) -> None:
         if selected:
             ax.plot([row["window"] for row in selected], [row["rmse"] for row in selected],
                     color=color, marker=marker, ms=3.5, lw=1.2, label=name)
-    ax.set(xlabel="用于拟合的早期循环数 N", ylabel="SOH 预测 RMSE",
+    ax.set(xlabel="拟合截止循环 N", ylabel="SOH 预测 RMSE",
            title=f"截断验证（第 N+1 至 {pipeline.config.validation_end} 循环）")
     if rows:
+        cutoffs = sorted({row["window"] for row in rows})
+        if len(cutoffs) <= 8:
+            ax.set_xticks(cutoffs)
         ax.legend(ncol=3)
+    else:
+        ax.text(0.5, 0.5, "无有效验证点", transform=ax.transAxes, ha="center")
     _panel(ax, "a")
 
     predictions = defaultdict(list)
     chosen = pipeline.q3.get("selected_method", "gpr")
+    window = pipeline.q3["selected_window"]
     for row in pipeline.q3.get("test_predictions", []):
         if row["method"] == chosen:
             predictions[str(row["battery_id"])].append(row)
     for panel_index, battery_id in enumerate(ids[:9]):
         record = observations[battery_id]
         ax = fig.add_subplot(grid[1 + panel_index // 3, panel_index % 3])
-        column = pipeline._soh_column(record.rows)
-        x = np.array([float(row["cycle"]) for row in record.rows])
-        y = np.array([float(row[column]) for row in record.rows])
-        ax.plot(x, y, color="#2B2B2B", lw=0.9, label="观测")
+        x, y = pipeline._window_series(record, window)
+        gaps = np.flatnonzero(np.diff(x) > 1) + 1
+        ax.plot(np.insert(x, gaps, np.nan), np.insert(y, gaps, np.nan), color="#2B2B2B", lw=0.9,
+                marker="." if len(gaps) or len(x) < 3 else None, ms=2, label="窗口内观测")
         pred = sorted(predictions[battery_id], key=lambda row: row["cycle"])
         if pred:
             px = np.array([row["cycle"] for row in pred])
             py = np.array([row["soh_pred"] for row in pred])
-            ax.plot(px, py, color=SIGNAL, lw=1.1, label=f"{METHOD[chosen][0]} 预测")
+            ax.plot(px, py, color=METHOD[chosen][1], lw=1.1, marker="." if len(px) == 1 else None,
+                    label=f"{METHOD[chosen][0]} 预测")
             sd = np.array([row.get("soh_pred_sd", np.nan) for row in pred])
             if np.any(np.isfinite(sd)):
                 ax.fill_between(px, py - 1.96 * sd, py + 1.96 * sd, color=PALE, lw=0)
-        ax.axvline(pipeline.config.validation_cut, color="#9CA3AF", ls=":", lw=0.6)
+        else:
+            ax.text(0.5, 0.5, "窗口内观测不足", transform=ax.transAxes, ha="center")
+        ax.axvline(window, color="#9CA3AF", ls=":", lw=0.6)
         ax.set_title(f"电池 {battery_id}", fontsize=7)
         if panel_index + 3 >= min(len(ids), 9):
             ax.set_xlabel("循环次数")
@@ -266,7 +275,7 @@ def _q3(pipeline: Any, directory: Path, data_source: str) -> None:
     forecast = f"测试电池第 {horizon} 循环预测" if predictions else "无可用测试预测"
     if len(ids) > 9:
         forecast += f"（展示前 9/{len(ids)} 块）"
-    fig.suptitle(f"Q3｜{selection} {METHOD[chosen][0]} 模型，{forecast}", fontsize=9, fontweight="bold", y=0.995)
+    fig.suptitle(f"Q3｜{selection} {METHOD[chosen][0]}（N={window}），{forecast}", fontsize=9, fontweight="bold", y=0.995)
     _save(fig, directory, "fig_q3_truncated_validation", data_source)
 
 
@@ -347,6 +356,8 @@ def export_nature_figures(pipeline: Any, directory: str | Path, data_source: str
         "- 区间：LME 为正态近似 95% CI；GPR 阴影为均值 ±1.96 个预测标准差。\n"
         "- 完整定量源数据位于上一级输出目录的 CSV/JSON 文件。\n"
         f"- 模型 EoL 使用 SOH={pipeline.config.threshold:g}。原始 SOH 越过阈值不能单独验证绝对寿命。\n"
+        f"- Q3 拟合截止第 {pipeline.q3['selected_window']} 循环。窗口内有效观测不足的测试电池共 "
+        f"{pipeline.q3['n_test_insufficient']} 块。\n"
         "- Q3 以完整轨迹的 GPR 拟合值计算 EoL 代理误差。Q4 使用代理寿命。\n"
     )
     (target / "QA_NOTES.md").write_text(notes, encoding="utf-8")

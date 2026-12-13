@@ -33,6 +33,11 @@ class PipelineSmokeTest(unittest.TestCase):
             self.assertTrue((output / "q4_recommendation.json").exists())
             self.assertTrue((output / "figures" / "fig_q4_calibration_and_pareto.svg").exists())
             manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["q3"]["selection_source"], "validation")
+            self.assertEqual(manifest["q3"]["n_test_predicted"], 9)
+            self.assertEqual(manifest["q3"]["n_test_insufficient"], 0)
+            cutoff = manifest["q3"]["selected_window"]
+            self.assertTrue(all(r["window"] == cutoff for r in result["q3"]["test_predictions"]))
             diagnostics = manifest["q1"]["eol_diagnostics"]
             self.assertEqual(diagnostics["n_raw_crossings"], 0)
             self.assertEqual(diagnostics["n_complete_spreads"], 49)
@@ -44,6 +49,9 @@ class PipelineSmokeTest(unittest.TestCase):
             for svg in svgs:
                 labels = "".join(ET.parse(svg).getroot().itertext())
                 self.assertIn("合成数据演示｜不可作为竞赛结论", labels, svg.name)
+                if "q3" in svg.name:
+                    self.assertIn(f"N={cutoff}", labels)
+                    self.assertIn("151–200", labels)
 
     def test_official_cycle_12_interpolation_and_ir_zero(self):
         cycles, summary = make_demo_data(n_full=2, n_test=0)

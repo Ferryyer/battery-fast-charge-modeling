@@ -51,6 +51,11 @@ class PipelineConfig:
 
     def __post_init__(self) -> None:
         self.threshold = soh_threshold(self.threshold)
+        limits = (self.validation_cut, self.validation_end, *self.prediction_windows)
+        if any(isinstance(n, bool) or not isinstance(n, (int, np.integer)) or n <= 0 for n in limits):
+            raise ValueError("Q3 cycle cutoffs must be positive integers")
+        if self.validation_end <= self.validation_cut:
+            raise ValueError("validation_end must be greater than validation_cut")
 
 
 @dataclass
@@ -72,6 +77,14 @@ def _num(row: dict[str, Any], key: str) -> float:
 def _median_or_nan(values: Iterable[float]) -> float:
     values = np.asarray([x for x in values if np.isfinite(x)], dtype=float)
     return float(np.median(values)) if len(values) else float("nan")
+
+
+def _eol_summary(fits: dict[str, CurveFit]) -> tuple[float, float]:
+    """Compute spread only if all three fits have finite lifetime estimates."""
+    values = [fit.eol for fit in fits.values() if np.isfinite(fit.eol)]
+    median = float(np.median(values)) if values else float("nan")
+    spread = float(np.ptp(values) / median) if len(values) == 3 and median > 0 else float("nan")
+    return median, spread
 
 
 def _linear_slope(x: np.ndarray, y: np.ndarray) -> float:
@@ -300,11 +313,7 @@ class BatteryPipeline:
             self.curve_fits[bid] = fits
             meta = record.metadata
             eol_values = {f"eol_{name}": fit.eol for name, fit in fits.items()}
-            finite_eols = np.array([v for v in eol_values.values() if np.isfinite(v)], dtype=float)
-            eol_median = float(np.median(finite_eols)) if len(finite_eols) else float("nan")
-            # One finite model alone would misleadingly suggest perfect agreement.
-            eol_spread = (float(np.ptp(finite_eols) / eol_median)
-                          if len(finite_eols) == 3 and eol_median > 0 else float("nan"))
+            eol_median, eol_spread = _eol_summary(fits)
             first_n = valid & (x <= self.config.validation_cut)
             first_x, first_y = x[first_n], y[first_n]
             late = valid & (x >= self.config.validation_cut - 20)
@@ -557,8 +566,25 @@ class BatteryPipeline:
         return {"method": "batch-stratified permutation ANOVA", "groups": int(len(unique)), "statistic": float(observed),
                 "p_value": float((greater + 1) / (self.config.permutation_count + 1))}
 
+    @staticmethod
+    def _window_rows(record: BatteryRecord, cut: int) -> list[dict[str, Any]]:
+        rows = [row for row in record.rows if row["cycle"] <= cut]
+        # The cycle-12 correction uses the following observation. If that
+        # neighbour is outside this window, the corrected point is unavailable.
+        if rows and rows[-1].get("official_cycle_12_interpolated"):
+            rows.pop()
+        return rows
+
+    def _window_series(self, record: BatteryRecord, cut: int) -> tuple[np.ndarray, np.ndarray]:
+        rows = self._window_rows(record, cut)
+        column = self._soh_column(rows)
+        x = np.array([row["cycle"] for row in rows], dtype=float)
+        y = np.array([row[column] for row in rows], dtype=float)
+        valid = np.isfinite(y)
+        return x[valid], y[valid]
+
     def _early_features(self, record: BatteryRecord, n: int) -> dict[str, float]:
-        rows = [r for r in record.rows if _num(r, "cycle") <= n]
+        rows = self._window_rows(record, n)
         column = self._soh_column(rows)
         all_cycle = np.array([_num(r, "cycle") for r in rows])
         all_soh = np.array([_num(r, column) for r in rows])
@@ -581,10 +607,7 @@ class BatteryPipeline:
                 "chargetime_slope": _linear_slope(all_cycle[charge_valid], charge[charge_valid])}
 
     def _predict_curve(self, record: BatteryRecord, cut: int, end: int, method: str) -> tuple[np.ndarray, float]:
-        rows = [r for r in record.rows if _num(r, "cycle") <= cut]
-        column = self._soh_column(rows)
-        x = np.array([_num(r, "cycle") for r in rows])
-        y = np.array([_num(r, column) for r in rows])
+        x, y = self._window_series(record, cut)
         fits = fit_all_curves(x, y, threshold=self.config.threshold)
         fit = fits.get(method)
         if fit is None:
@@ -596,24 +619,23 @@ class BatteryPipeline:
         if not self.metrics:
             self.build_metrics()
         full_records = [self.records[str(r["battery_id"])] for r in self.metrics
-                        if not r["is_test"] and r["n_cycles"] >= self.config.validation_end]
+                        if not r["is_test"] and r["end_cycle"] >= self.config.validation_end]
         fit_cache: dict[tuple[str, int], dict[str, CurveFit]] = {}
 
         def cached_fits(record: BatteryRecord, cut: int) -> dict[str, CurveFit]:
             key = (record.battery_id, cut)
             if key not in fit_cache:
-                rows = [r for r in record.rows if _num(r, "cycle") <= cut]
-                column = self._soh_column(rows)
-                x = np.array([_num(r, "cycle") for r in rows])
-                y = np.array([_num(r, column) for r in rows])
+                x, y = self._window_series(record, cut)
                 fit_cache[key] = fit_all_curves(x, y, threshold=self.config.threshold)
             return fit_cache[key]
 
         validation_rows = []
-        for n in self.config.prediction_windows:
+        windows = [n for n in dict.fromkeys(self.config.prediction_windows) if n <= self.config.validation_cut]
+        for n in windows:
             for method in ("linear", "power", "gpr"):
                 actual_all, predicted_all = [], []
                 eol_errors = []
+                cells = 0
                 for record in full_records:
                     rows = record.rows
                     truth_column = self._soh_column(rows)
@@ -626,15 +648,18 @@ class BatteryPipeline:
                         pred, eol_from_cut = fit.predict(target_cycles), fit.eol
                     actual = np.array([truth.get(int(c), np.nan) for c in target_cycles])
                     valid = np.isfinite(actual) & np.isfinite(pred)
-                    if np.any(valid):
-                        actual_all.extend(actual[valid]); predicted_all.extend(pred[valid])
+                    if not np.any(valid):
+                        continue
+                    cells += 1
+                    actual_all.extend(actual[valid])
+                    predicted_all.extend(pred[valid])
                     # Compare against a full-trajectory GPR fit, even if raw SOH crossed the threshold.
                     full_fit = self.curve_fits.get(record.battery_id, {}).get("gpr")
                     if full_fit is not None and np.isfinite(eol_from_cut) and np.isfinite(full_fit.eol):
                         eol_errors.append(eol_from_cut - full_fit.eol)
                 a = np.asarray(actual_all); p = np.asarray(predicted_all)
                 if len(a):
-                    validation_rows.append({"window": n, "method": method, "n_points": len(a),
+                    validation_rows.append({"window": n, "method": method, "n_points": len(a), "n_cells": cells,
                                             "rmse": float(np.sqrt(np.mean((a - p) ** 2))),
                                             "mae": float(np.mean(np.abs(a - p))),
                                             "mape_pct": float(np.mean(np.abs((a - p) / np.maximum(np.abs(a), 1e-8))) * 100),
@@ -646,44 +671,62 @@ class BatteryPipeline:
             selected_method = best["method"]
             selected_window = int(best["window"])
         else:
-            best = {}; selected_method = "gpr"; selected_window = self.config.validation_cut
+            best = {}
+            selected_method = "gpr"
+            selected_window = max(windows, default=self.config.validation_cut)
+
+        # Select the observation cutoff on training cells only. The requested
+        # forecast horizon stays fixed, even for short observation windows.
+        future = np.arange(self.config.validation_cut + 1, self.config.validation_end + 1, dtype=float)
         test_predictions = []
+        test_records = []
+        insufficient = 0
         for metric in self.metrics:
             if not metric["is_test"]:
                 continue
             record = self.records[str(metric["battery_id"])]
-            for method in ("linear", "power", "gpr"):
-                fit = self.curve_fits.get(record.battery_id, {}).get(method)
-                if fit is None:
-                    continue
-                future = np.arange(self.config.validation_cut + 1, self.config.validation_end + 1, dtype=float)
+            x, y = self._window_series(record, selected_window)
+            if len(x) < 3:
+                insufficient += 1
+                continue
+            test_records.append(record)
+            fits = fit_all_curves(x, y, threshold=self.config.threshold)
+            _, spread = _eol_summary(fits)
+            for method, fit in fits.items():
                 values = fit.predict(future)
                 stds = fit.predict_std(future)[1] if method == "gpr" else np.full_like(future, np.nan)
-                row_base = {"battery_id": record.battery_id, "policy": metric["policy"], "method": method}
+                row_base = {"battery_id": record.battery_id, "policy": metric["policy"], "method": method,
+                            "window": selected_window, "n_observations": len(x), "last_observed_cycle": int(x[-1])}
                 for cycle, value, std in zip(future.astype(int), values, stds):
                     test_predictions.append({**row_base, "cycle": int(cycle), "soh_pred": float(value),
-                                             "soh_pred_sd": float(std),
-                                             "eol": fit.eol, "eol_spread": metric.get("eol_spread")})
+                                             "soh_pred_sd": float(std), "eol": fit.eol, "eol_spread": spread})
         # Early-feature regression is an interpretable Severson-style companion
         # model. It predicts log10(EoL) from observable early summaries.
         feature_names = ["soh_last", "soh_slope", "soh_diff_std", "ir_last", "ir_slope", "tavg_mean", "tavg_slope", "chargetime_mean", "chargetime_slope"]
-        train_records = [self.records[str(r["battery_id"])] for r in self.metrics if not r["is_test"] and np.isfinite(to_float(r.get("eol_median")))]
-        F = np.array([[self._early_features(rec, self.config.validation_cut).get(name, np.nan) for name in feature_names] for rec in train_records])
-        target = np.log10(np.array([next(m["eol_median"] for m in self.metrics if m["battery_id"] == rec.battery_id) for rec in train_records])) if train_records else np.array([])
-        if len(F) >= 4:
-            F, fmean, fscale = standardise(F)
-            F = np.nan_to_num(F)
-            coef = ridge_fit(np.column_stack([np.ones(len(F)), F]), target, alpha=1.0)
-            severson_predictions = []
-            for rec in self.records.values():
-                if any(m["battery_id"] == rec.battery_id and m["is_test"] for m in self.metrics):
-                    raw_f = np.array([self._early_features(rec, self.config.validation_cut).get(name, np.nan) for name in feature_names])
-                    scaled = np.nan_to_num((raw_f - fmean) / fscale)
-                    severson_predictions.append({"battery_id": rec.battery_id, "eol_pred_severson_style": float(10 ** (np.column_stack([np.ones(1), scaled[None, :]]) @ coef)[0])})
-        else:
-            severson_predictions = []
+        def early_vector(rec: BatteryRecord) -> np.ndarray:
+            features = self._early_features(rec, selected_window)
+            return np.array([features[name] for name in feature_names])
+
+        train = [row for row in self.metrics if not row["is_test"] and np.isfinite(row["eol_median"])
+                 and row["eol_median"] > 0
+                 and len(self._window_series(self.records[row["battery_id"]], selected_window)[0]) >= 3]
+        severson_predictions = []
+        if len(train) >= 4 and test_records:
+            features = np.array([early_vector(self.records[row["battery_id"]]) for row in train])
+            available = np.any(np.isfinite(features), axis=0)
+            design, fmean, fscale = standardise(features[:, available])
+            target = np.log10([row["eol_median"] for row in train])
+            coef = ridge_fit(np.column_stack([np.ones(len(train)), design]), target, alpha=1.0)
+            for rec in test_records:
+                raw_f = early_vector(rec)[available]
+                scaled = np.nan_to_num((raw_f - fmean) / fscale)
+                predicted = float(10 ** (np.r_[1.0, scaled] @ coef))
+                severson_predictions.append({"battery_id": rec.battery_id, "window": selected_window,
+                                              "eol_pred_severson_style": predicted})
         self.q3 = {"status": "ok", "validation": validation_rows, "selected_method": selected_method,
                    "selected_window": selected_window, "selected_validation": best,
+                   "selection_source": "validation" if best else "fallback",
+                   "n_test_predicted": len(test_records), "n_test_insufficient": insufficient,
                    "test_predictions": test_predictions, "early_feature_eol_predictions": severson_predictions,
                    "note": f"EoL errors use full-trajectory GPR at SOH={self.config.threshold:g} as a proxy. "
                            "They do not validate absolute lifetime."}
@@ -933,7 +976,9 @@ class BatteryPipeline:
                     "config": _json_safe(self.config.__dict__),
                     "q1": {"n_batteries": len(self.metrics), "n_policies": len(self.q1.get("policy_summary", [])),
                            "eol_diagnostics": self.eol_diagnostics()},
-                    "q2": {"status": self.q2.get("status")}, "q3": {"selected_method": self.q3.get("selected_method"), "selected_window": self.q3.get("selected_window")},
+                    "q2": {"status": self.q2.get("status")},
+                    "q3": {key: self.q3[key] for key in ("selected_method", "selected_window", "selection_source",
+                                                          "n_test_predicted", "n_test_insufficient")},
                     "q4": {"status": self.q4.get("status"), "n_pareto": len(self.q4.get("pareto", []))}}
         (output / "manifest.json").write_text(json.dumps(_json_safe(manifest), ensure_ascii=False, indent=2), encoding="utf-8")
         self._plot(output, data_source=data_source)

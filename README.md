@@ -123,6 +123,16 @@ Raw downcrossings count each eligible cell once, excluding interpolated observat
 The spread denominator requires three finite model estimates and a positive median.
 Neither a raw crossing nor agreement with a fitted curve establishes physical lifetime.
 
+### Q3 的观测与预测区间 / Q3 observation and forecast windows
+
+**旧结果复核。** v0.2.0 及更早版本可能用全部已提供的测试观测做预测。若选中的 N 早于最后一次观测，或训练轨迹中间有缺测，请用原始输入重跑 Q3、审计和图表。
+
+- `manifest.json` 的 `q3.selected_window` 是拟合截止的循环编号 N。三种曲线、早期特征和区间审计只使用编号不超过 N 的观测。请确保自行提供的平滑列也只使用当时已知的数据。
+- 各窗口的验证区间为 N+1 至 `validation_end`。留意 `q3_validation.csv` 中的 `n_cells` 和 `n_points`，缺测循环会减少有效点数。只比较未超过 `validation_cut` 的候选窗口，按轨迹 RMSE、MAE 依次选择。若无法验证，`selection_source` 为 `fallback`，使用最长的合格窗口和 GPR。没有合格窗口时使用 `validation_cut`。
+- 测试预测与区间覆盖率始终从 `validation_cut + 1` 开始，默认第 151–200 次。若 N=100，拟合不使用第 101–150 次观测。`q3_test_predictions.csv` 记录窗口、有效观测数和最后一个有效循环。窗口内不足三点的测试电池只计入 `n_test_insufficient`。
+
+For v0.2.0 and earlier, rerun Q3, the audit and both figure sets if a test cell had data past the selected cutoff or a training trajectory had gaps. The fitted prefix ends at cycle N. The forecast and coverage checks still start after the configured test boundary. Validation spans vary by N, so check the numbers of cells and observed targets alongside RMSE. Supply smoothing features computed without future data. These checks do not validate physical lifetime.
+
 ### 中文图表字体 / Chinese figure labels
 
 导出前请安装含中文的字体，例如苹方、微软雅黑、思源黑体或文泉驿微米黑。Debian 和 Ubuntu 可安装 `fonts-wqy-microhei`。重新启动 Python 后再导图，在 `figures/QA_NOTES.md` 核对所用字体。缺字会影响坐标、图例和合成数据声明。

@@ -202,7 +202,7 @@ def _figure_prediction_validation(pipeline: BatteryPipeline, directory: Path, da
             selected = sorted([row for row in rows if row["method"] == method], key=lambda row: row["window"])
             ax.plot([row["window"] for row in selected], [row[metric] for row in selected],
                     color=color, marker=marker, lw=1.2, ms=3.4, label=name)
-        ax.set(xlabel="早期观测窗 N（循环）", ylabel=label, title=title)
+        ax.set(xlabel="拟合截止循环 N", ylabel=label, title=title)
     axes[0, 0].legend(ncol=3)
     _panel(axes[0, 0], "a")
     _panel(axes[0, 1], "b")
@@ -213,10 +213,16 @@ def _figure_prediction_validation(pipeline: BatteryPipeline, directory: Path, da
         ax.plot([row["window"] for row in selected], [row["eol_proxy_mae"] for row in selected],
                 color=color, marker=marker, lw=1.2, ms=3.4, label=name)
     _scale_wide_range(ax, "y")
-    ax.set(xlabel="早期观测窗 N（循环）", ylabel="EoL 代理 MAE（循环）",
+    ax.set(xlabel="拟合截止循环 N", ylabel="EoL 代理 MAE（循环）",
            title="相对完整轨迹 GPR 的 EoL 误差")
     _panel(ax, "c")
 
+    cutoffs = sorted({row["window"] for row in rows})
+    for panel in (axes[0, 0], axes[0, 1], axes[1, 0]):
+        if not cutoffs:
+            panel.text(0.5, 0.5, "无有效验证点", transform=panel.transAxes, ha="center")
+        elif len(cutoffs) <= 8:
+            panel.set_xticks(cutoffs)
     coverage = _gpr_coverage_by_battery(pipeline)
     ax = axes[1, 1]
     ordered = sorted(coverage, key=lambda row: row["coverage"])
@@ -229,7 +235,7 @@ def _figure_prediction_validation(pipeline: BatteryPipeline, directory: Path, da
     else:
         ax.text(0.5, 0.5, "无有效验证点", transform=ax.transAxes, ha="center")
     horizon = f"{pipeline.config.validation_cut + 1}–{pipeline.config.validation_end}"
-    ax.set(xlabel="非测试电池（按覆盖率排序）", ylabel=f"{horizon} 循环覆盖率", title="GPR 95% 区间的逐电池校准")
+    ax.set(xlabel="非测试电池（按覆盖率排序）", ylabel=f"{horizon} 循环覆盖率", title=f"GPR 95% 区间校准（N={pipeline.q3['selected_window']}）")
     ax.set_ylim(-0.03, 1.04)
     ax.legend(loc="lower right")
     _panel(ax, "d")
@@ -326,7 +332,7 @@ def export_additional_figures(pipeline: BatteryPipeline, directory: str | Path,
         "data_source": data_source,
         "eol_diagnostics": diag,
         "max_relative_effect_change": max_change,
-        "gpr_coverage": {"n": count, "coverage": pooled},
+        "gpr_coverage": {"window": pipeline.q3["selected_window"], "n": count, "coverage": pooled},
         "archetype": "quantitative grid",
         "backend": "Python/matplotlib",
         "font_family": family,
