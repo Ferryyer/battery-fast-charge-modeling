@@ -55,6 +55,12 @@ and `selection_source` in the model manifest before interpreting Q3. A fallback 
 validation evidence. Rerun results from v0.2.0 or earlier if the selected cutoff preceded
 the final test observation or a training trajectory had gaps.
 
+To compare cutoffs on the same training cells and observed target cycles, preview
+`battery-model --demo --q3-validation common --check-input`. Inspect `q3.windows`
+for lost training support, then pass `--q3-validation common` to all three commands.
+It scores cycles 151–200, even with a fixed N. The default `per-window` scoring
+starts at N+1. Report the mode, cells, points and any incomplete candidates with the scores.
+
 ### 2. Modeling User Cycle & Policy Data
 
 Start with a read-only split check. Review inferred train/test counts, skipped cycles and

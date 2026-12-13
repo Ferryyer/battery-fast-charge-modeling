@@ -20,6 +20,8 @@ def q3_window(value: str) -> int:
 def add_model_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--threshold", type=soh_threshold, default=PipelineConfig.threshold,
                         help="EoL SOH fraction in (0, 1] (default: %(default)s)")
+    parser.add_argument("--q3-validation", choices=("per-window", "common"), default="per-window",
+                        help="score from N+1 (default) or use the same training cells and cycles 151–200")
     parser.add_argument("--q3-window", type=q3_window, metavar="N",
                         help="fit Q3 through cycle N (1–150), keeping the forecast at cycles 151–200")
 
@@ -27,6 +29,7 @@ def add_model_arguments(parser: argparse.ArgumentParser) -> None:
 def model_config(args: argparse.Namespace) -> PipelineConfig:
     return PipelineConfig(
         threshold=args.threshold,
+        q3_validation=args.q3_validation,
         prediction_windows=(args.q3_window,) if args.q3_window is not None else PipelineConfig.prediction_windows,
         permutation_count=max(1, getattr(args, "permutations", PipelineConfig.permutation_count)),
     )
@@ -64,7 +67,14 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(str(exc))
     if args.check_input:
         report = {"data_source": source, **pipeline.input_summary()}
-        if args.q3_window is not None:
+        if config.q3_validation == "common":
+            report["q3"] = {
+                "validation_mode": config.q3_validation,
+                "validation_start": config.validation_cut + 1,
+                "validation_end": config.validation_end,
+                "windows": pipeline.q3_window_summaries(),
+            }
+        elif args.q3_window is not None:
             report["q3"] = pipeline.q3_window_summary(args.q3_window)
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0

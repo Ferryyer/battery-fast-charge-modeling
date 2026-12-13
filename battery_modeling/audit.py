@@ -23,24 +23,24 @@ def _gpr_coverage_by_battery(pipeline: BatteryPipeline) -> list[dict[str, Any]]:
     """Fit through the selected Q3 window and assess the exported forecast horizon."""
     window = (pipeline.q3 or pipeline.run_q3())["selected_window"]
     output = []
-    for metric in pipeline.metrics:
-        if metric["is_test"] or metric["end_cycle"] < pipeline.config.validation_end:
-            continue
-        record = pipeline.records[str(metric["battery_id"])]
+    common = pipeline.config.q3_validation == "common"
+    future, sample = pipeline._validation_sample(window, coverage=True)
+    for record, actual in sample:
         x, y = pipeline._window_series(record, window)
         fit = fit_all_curves(x, y, threshold=pipeline.config.threshold).get("gpr")
         if fit is None:
+            if common:
+                return []
             continue
-        truth_column = pipeline._soh_column(record.rows)
-        truth = {int(to_float(row["cycle"])): to_float(row[truth_column]) for row in record.rows}
-        future = np.arange(pipeline.config.validation_cut + 1, pipeline.config.validation_end + 1)
         mean, std = fit.predict_std(future)
-        actual = np.array([truth.get(int(cycle), np.nan) for cycle in future])
-        valid = np.isfinite(actual) & np.isfinite(mean) & np.isfinite(std)
+        valid = np.isfinite(actual) & np.isfinite(mean) & np.isfinite(std) & (std >= 0)
+        if common and not np.array_equal(valid, np.isfinite(actual)):
+            # A partially available interval cannot describe the common sample.
+            return []
         count = int(np.sum(valid))
         if count:
             covered = int(np.sum(np.abs(actual[valid] - mean[valid]) <= 1.96 * std[valid]))
-            output.append({"battery_id": metric["battery_id"], "window": window, "n_observations": len(x),
+            output.append({"battery_id": record.battery_id, "window": window, "n_observations": len(x),
                            "coverage": covered / count, "n": count, "covered": covered})
     return output
 
@@ -106,16 +106,22 @@ def run_adversarial_audit(pipeline: BatteryPipeline) -> list[dict[str, Any]]:
     window = pipeline.q3["selected_window"]
     skipped = pipeline.q3["n_test_insufficient"]
     validated = pipeline.q3["selection_source"] == "validation"
-    checks.append(_check("q3_observation_window", "PASS" if validated and not skipped else "WARN",
-                         window, "有可用验证，且测试电池窗口内均有至少 3 个有效 SOH 观测",
-                         f"拟合截止第 {window} 循环。选择依据为{'截断验证' if validated else '默认回退'}。"
-                         f"观测不足而未预测的测试电池共 {skipped} 块。"))
+    incomplete = pipeline.q3["incomplete_candidates"]
+    selected = pipeline.q3["selected_validation"]
+    scores = (f"选中模型使用 {selected['n_cells']} 块训练电池的 {selected['n_points']} 个真值点。"
+              if validated else "无有效验证分数，使用默认回退。")
+    checks.append(_check("q3_observation_window", "PASS" if validated and not skipped and not incomplete else "WARN",
+                         window, "有验证分数、候选预测完整，且测试电池窗口内均有至少 3 个有效 SOH 观测",
+                         f"{pipeline.config.q3_validation_label()}，拟合截止第 {window} 循环。{scores}"
+                         f"排除预测不完整的候选共 {incomplete} 个。观测不足而未预测的测试电池共 {skipped} 块。"))
 
     coverage, n_coverage = _pooled_coverage(_gpr_coverage_by_battery(pipeline))
     coverage_status = "PASS" if 0.85 <= coverage <= 0.99 else "WARN"
+    coverage_note = ("过低为欠覆盖，过高为过度保守。" if n_coverage
+                     else "没有可评估的区间覆盖率。请核对真值、预测均值和标准差。")
     checks.append(_check("gpr_95pct_coverage", coverage_status, coverage, "0.85–0.99",
                          f"拟合截止第 {window} 循环。第 {pipeline.config.validation_cut + 1}–{pipeline.config.validation_end} 循环共 "
-                         f"{n_coverage} 个真值点。过低为欠覆盖，过高为过度保守。"))
+                         f"{n_coverage} 个可评估点。{coverage_note}"))
 
     max_change, batch_changes = _leave_one_batch(pipeline)
     stability_status = "PASS" if max_change <= 2 else "WARN"

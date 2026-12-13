@@ -40,7 +40,7 @@ battery-model --demo --check-input
 To install the release wheel, verify its SHA-256 digest and run the following commands from the download directory.
 
 ```sh
-python -m pip install ./battery_fast_charge_modeling-0.3.0-py3-none-any.whl
+python -m pip install ./battery_fast_charge_modeling-0.4.0-py3-none-any.whl
 battery-model --demo --check-input
 ```
 
@@ -117,7 +117,7 @@ used 0.80 even when the plot showed a different threshold.
 
 - `n_raw_crossings / n_raw_eligible` 统计至少有两次有效原始 SOH 观测的电池。相邻有效点从阈值以上降到阈值或以下，每块计一次，排除插值点。初始值就在阈值以下不算一次下穿。
 - `n_high_spreads / n_complete_spreads` 统计线性、幂律、GPR 均有有限 EoL 且中位数为正的电池。极差除以中位数超过警示值才计入分子，模型不全时 `eol_spread` 为缺失值。
-- Q3 的轨迹误差评估第 N+1 循环至验证终点。EoL 代理误差以完整轨迹的 GPR 估计为参考。GPR 区间覆盖率按有效观测点汇总。
+- Q3 的轨迹误差默认评估第 N+1 循环至验证终点，可改为共同验证。EoL 代理误差以完整轨迹的 GPR 估计为参考。GPR 区间覆盖率按有效观测点汇总。
 
 Raw downcrossings count each eligible cell once, excluding interpolated observations.
 The spread denominator requires three finite model estimates and a positive median.
@@ -153,10 +153,33 @@ available validation targets before fitting. It writes no files.
 **旧结果复核。** v0.2.0 及更早版本可能用全部已提供的测试观测做预测。若选中的 N 早于最后一次观测，或训练轨迹中间有缺测，请用原始输入重跑 Q3、审计和图表。
 
 - `manifest.json` 的 `q3.selected_window` 是拟合截止的循环编号 N。三种曲线、早期特征和区间审计只使用编号不超过 N 的观测。请确保自行提供的平滑列也只使用当时已知的数据。
-- 各窗口的验证区间为 N+1 至 `validation_end`。留意 `q3_validation.csv` 中的 `n_cells` 和 `n_points`，缺测循环会减少有效点数。只比较未超过 `validation_cut` 的候选窗口，按轨迹 RMSE、MAE 依次选择。若无法验证，`selection_source` 为 `fallback`，使用最长的合格窗口和 GPR。没有合格窗口时使用 `validation_cut`。
+- 默认各窗口的验证区间为 N+1 至 `validation_end`。留意 `q3_validation.csv` 中的 `n_cells` 和 `n_points`，缺测循环会减少有效点数。只比较未超过 `validation_cut` 的候选窗口，按轨迹 RMSE、MAE 依次选择。若无法验证，`selection_source` 为 `fallback`，使用最长的合格窗口和 GPR。没有合格窗口时使用 `validation_cut`。
 - 测试预测与区间覆盖率始终从 `validation_cut + 1` 开始，默认第 151–200 次。若 N=100，拟合不使用第 101–150 次观测。`q3_test_predictions.csv` 记录窗口、有效观测数和最后一个有效循环。窗口内不足三点的测试电池只计入 `n_test_insufficient`。
 
-For v0.2.0 and earlier, rerun Q3, the audit and both figure sets if a test cell had data past the selected cutoff or a training trajectory had gaps. The fitted prefix ends at cycle N. The forecast and coverage checks still start after the configured test boundary. Validation spans vary by N, so check the numbers of cells and observed targets alongside RMSE. Supply smoothing features computed without future data. These checks do not validate physical lifetime.
+For v0.2.0 and earlier, rerun Q3, the audit and both figure sets if a test cell had data past the selected cutoff or a training trajectory had gaps. The fitted prefix ends at cycle N. The forecast and coverage checks still start after the configured test boundary. By default, validation spans vary by N, so check the numbers of cells and observed targets alongside RMSE. Supply smoothing features computed without future data. These checks do not validate physical lifetime.
+
+### 用相同观测比较窗口 / Compare cutoffs on the same observations
+
+默认的 `--q3-validation per-window` 保留逐窗评分口径。N=50 可验证第 51–200 次循环，N=150 只能验证第 151–200 次。若想比较哪个窗口更适合预测第 151–200 次循环，在三个命令中都加上 `--q3-validation common`。可以先预览，无需拟合或写入文件。
+
+```sh
+battery-model --demo --q3-validation common --check-input
+battery-model --demo --q3-validation common --output-dir outputs/demo-common --permutations 200
+```
+
+| 合成示例 · 候选截止点 N | 逐窗验证点数 / Per-window | 共同验证点数 / Common |
+| ---: | ---: | ---: |
+| 50 | 6,000 | 2,000 |
+| 100 | 4,000 | 2,000 |
+| 125 | 3,000 | 2,000 |
+| 150 | 2,000 | 2,000 |
+
+共同验证要求训练电池在每个候选窗口内都有至少三个可用 SOH 观测，且轨迹延伸到验证终点或更远。只计入预测区间内有真值的循环。缺测不会补零，同一块电池的观测越多，评分权重越高。查看预览中的 `q3.windows` 和导出表中的 `n_cells`、`n_points`，短窗口可能缩小可比较的样本。区间覆盖率也使用这组电池。若任一真值点缺少有效的 GPR 均值或标准差，整体覆盖率标为不可估计。EoL 代理误差另需有限估计，不作为选窗依据。
+
+Use `--q3-validation common` on the model, audit and supplementary figure commands to score each candidate on the same observed training cell and cycle pairs in the forecast interval. Each fit still stops at N. The scoring interval starts at `validation_cut + 1` even when `--q3-window N` pins one cutoff. The preview lists each window's eligible cells and points before fitting. Short prefixes may shrink the shared sample. Each observed point has equal weight. This is a model selection score on training cells, with no independent test score or physical lifetime claim.
+
+`q3_validation.csv` records the mode, start and end. In common mode, a candidate missing predictions on any shared target is excluded and counted in `manifest.json` under `q3.incomplete_candidates`. With no usable scores, `selection_source` is `fallback`. The pipeline retains the requested forecast interval and reports an audit warning. It does not switch back to per-window scoring.
+共同验证中，预测不完整的候选会被排除并计数。无有效分数时明确回退，审计给出警告。请勿将回退结果解读为验证优胜。
 
 ### 中文图表字体 / Chinese figure labels
 

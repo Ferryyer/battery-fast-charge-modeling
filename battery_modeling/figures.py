@@ -227,7 +227,7 @@ def _q3(pipeline: Any, directory: Path, data_source: str) -> None:
             ax.plot([row["window"] for row in selected], [row["rmse"] for row in selected],
                     color=color, marker=marker, ms=3.5, lw=1.2, label=name)
     ax.set(xlabel="拟合截止循环 N", ylabel="SOH 预测 RMSE",
-           title=f"截断验证（第 N+1 至 {pipeline.config.validation_end} 循环）")
+           title=pipeline.config.q3_validation_label())
     if rows:
         cutoffs = sorted({row["window"] for row in rows})
         if len(cutoffs) <= 8:
@@ -270,7 +270,9 @@ def _q3(pipeline: Any, directory: Path, data_source: str) -> None:
         if panel_index == 0:
             ax.legend(loc="best", fontsize=5.5)
         _panel(ax, chr(ord("b") + panel_index))
-    selection = "截断验证选择" if rows else "无有效验证，默认使用"
+    selection = "共同验证选择" if pipeline.config.q3_validation == "common" else "截断验证选择"
+    if not rows:
+        selection = "无有效验证，默认使用"
     horizon = f"{pipeline.config.validation_cut + 1}–{pipeline.config.validation_end}"
     forecast = f"测试电池第 {horizon} 循环预测" if predictions else "无可用测试预测"
     if len(ids) > 9:
@@ -356,7 +358,7 @@ def export_nature_figures(pipeline: Any, directory: str | Path, data_source: str
         "- 区间：LME 为正态近似 95% CI；GPR 阴影为均值 ±1.96 个预测标准差。\n"
         "- 完整定量源数据位于上一级输出目录的 CSV/JSON 文件。\n"
         f"- 模型 EoL 使用 SOH={pipeline.config.threshold:g}。原始 SOH 越过阈值不能单独验证绝对寿命。\n"
-        f"- Q3 拟合截止第 {pipeline.q3['selected_window']} 循环。窗口内有效观测不足的测试电池共 "
+        f"- Q3 {pipeline.config.q3_validation_label()}，拟合截止第 {pipeline.q3['selected_window']} 循环。窗口内有效观测不足的测试电池共 "
         f"{pipeline.q3['n_test_insufficient']} 块。\n"
         "- Q3 以完整轨迹的 GPR 拟合值计算 EoL 代理误差。Q4 使用代理寿命。\n"
     )
