@@ -24,11 +24,12 @@ class FixedObservationWindowTests(unittest.TestCase):
             with self.subTest(command=command.__module__), \
                  patch.object(BatteryPipeline, "load", autospec=True, side_effect=RuntimeError("stop")) as load:
                 with self.assertRaisesRegex(RuntimeError, "stop"):
-                    command([*tables, "--threshold", "0.9", "--q3-window", "75"])
+                    command([*tables, "--threshold", "0.9", "--q3-window", "75", "--q3-validation", "common"])
                 config = load.call_args.args[0].config
                 self.assertEqual(config.prediction_windows, (75,))
                 self.assertEqual((config.validation_cut, config.validation_end), (150, 200))
                 self.assertEqual(config.threshold, 0.9)
+                self.assertEqual(config.q3_validation, "common")
 
     def test_invalid_cutoffs_rejected_before_any_file_io(self):
         tables = ["--cycle-train", "missing.csv", "--battery-summary", "missing.csv", "--output-dir", "unused"]
@@ -49,6 +50,7 @@ class FixedObservationWindowTests(unittest.TestCase):
                 config = cli.model_config(args)
                 self.assertEqual(config.prediction_windows, (50, 100, 125, 150) if cutoff is None else (cutoff,))
                 self.assertEqual(config.validation_cut, 150)
+                self.assertEqual(config.q3_validation, "per-window")
 
     def test_check_counts_eligible_prefixes_and_gaps_without_fitting_or_writing(self):
         groups = {

@@ -48,14 +48,22 @@ class PipelineConfig:
     permutation_count: int = 1000
     random_seed: int = 20260904
     spread_warning: float = 0.20
+    q3_validation: str = "per-window"
 
     def __post_init__(self) -> None:
         self.threshold = soh_threshold(self.threshold)
+        if self.q3_validation not in ("per-window", "common"):
+            raise ValueError("q3_validation must be 'per-window' or 'common'")
         limits = (self.validation_cut, self.validation_end, *self.prediction_windows)
         if any(isinstance(n, bool) or not isinstance(n, (int, np.integer)) or n <= 0 for n in limits):
             raise ValueError("Q3 cycle cutoffs must be positive integers")
         if self.validation_end <= self.validation_cut:
             raise ValueError("validation_end must be greater than validation_cut")
+
+    def q3_validation_label(self) -> str:
+        if self.q3_validation == "common":
+            return f"共同验证（第 {self.validation_cut + 1} 至 {self.validation_end} 循环）"
+        return f"截断验证（第 N+1 至 {self.validation_end} 循环）"
 
 
 @dataclass
@@ -207,6 +215,36 @@ class BatteryPipeline:
             "n_inferred_test": sum(cell["split_inferred"] and cell["is_test"] for cell in cells),
         }
 
+    def q3_windows(self) -> tuple[int, ...]:
+        """Return unique eligible cutoffs in the configured tie-breaking order."""
+        return tuple(int(n) for n in dict.fromkeys(self.config.prediction_windows)
+                     if n <= self.config.validation_cut)
+
+    def _validation_sample(
+        self, window: int, *, coverage: bool = False
+    ) -> tuple[np.ndarray, list[tuple[BatteryRecord, np.ndarray]]]:
+        """Select cells and truth before fitting. A gap never shifts a cycle number."""
+        common = self.config.q3_validation == "common"
+        required = self.q3_windows() if common else (window,)
+        after = self.config.validation_cut if common or coverage else window
+        cycles = np.arange(after + 1, self.config.validation_end + 1)
+        sample = []
+        if window not in required:
+            return cycles, sample
+        for _, record in sorted(self.records.items()):
+            if record.metadata["is_test"]:
+                continue
+            column = self._soh_column(record.rows)
+            observed = {int(row["cycle"]): row[column] for row in record.rows if np.isfinite(row[column])}
+            if max(observed) < self.config.validation_end:
+                continue
+            actual = np.array([observed.get(int(c), np.nan) for c in cycles])
+            if not np.any(np.isfinite(actual)):
+                continue
+            if all(len(self._window_series(record, n)[0]) >= 3 for n in required):
+                sample.append((record, actual))
+        return cycles, sample
+
     def q3_window_summary(self, window: int) -> dict[str, int]:
         """Count usable test prefixes and validation points without fitting or exporting."""
         if not self.records:
@@ -215,24 +253,27 @@ class BatteryPipeline:
                 or not 1 <= window <= self.config.validation_cut):
             raise ValueError("Q3 window must be a positive cycle up to validation_cut")
         window = int(window)
-        counts = {"window": window, "n_test_ready": 0, "n_test_insufficient": 0,
-                  "n_validation_cells": 0, "n_validation_points": 0}
-        for record in self.records.values():
-            x, _ = self._window_series(record, window)
-            if record.metadata["is_test"]:
-                counts["n_test_ready" if len(x) >= 3 else "n_test_insufficient"] += 1
-                continue
-            if len(x) < 3:
-                continue
-            column = self._soh_column(record.rows)
-            observed = [row["cycle"] for row in record.rows if np.isfinite(row[column])]
-            if observed[-1] < self.config.validation_end:
-                continue
-            points = sum(window < cycle <= self.config.validation_end for cycle in observed)
-            if points:
-                counts["n_validation_cells"] += 1
-                counts["n_validation_points"] += points
-        return counts
+        if self.config.q3_validation == "common" and window not in self.q3_windows():
+            raise ValueError("common validation needs a configured candidate window")
+        _, sample = self._validation_sample(window)
+        return self._window_counts(window, sample)
+
+    def q3_window_summaries(self) -> list[dict[str, int]]:
+        """Preview all cutoffs, computing the common training sample only once."""
+        if not self.records:
+            raise ValueError("load a valid cycle table before checking the windows")
+        windows = self.q3_windows()
+        if not windows or self.config.q3_validation != "common":
+            return [self.q3_window_summary(n) for n in windows]
+        _, sample = self._validation_sample(windows[0])
+        return [self._window_counts(n, sample) for n in windows]
+
+    def _window_counts(self, window: int, sample: list[tuple[BatteryRecord, np.ndarray]]) -> dict[str, int]:
+        tests = [r for r in self.records.values() if r.metadata["is_test"]]
+        ready = sum(len(self._window_series(r, window)[0]) >= 3 for r in tests)
+        return {"window": window, "n_test_ready": ready, "n_test_insufficient": len(tests) - ready,
+                "n_validation_cells": len(sample),
+                "n_validation_points": sum(int(np.isfinite(actual).sum()) for _, actual in sample)}
 
     def _merge_metadata(self) -> None:
         by_id = {}
@@ -645,53 +686,62 @@ class BatteryPipeline:
     def run_q3(self) -> dict[str, Any]:
         if not self.metrics:
             self.build_metrics()
-        full_records = [self.records[str(r["battery_id"])] for r in self.metrics
-                        if not r["is_test"] and r["end_cycle"] >= self.config.validation_end]
-        fit_cache: dict[tuple[str, int], dict[str, CurveFit]] = {}
-
-        def cached_fits(record: BatteryRecord, cut: int) -> dict[str, CurveFit]:
-            key = (record.battery_id, cut)
-            if key not in fit_cache:
-                x, y = self._window_series(record, cut)
-                fit_cache[key] = fit_all_curves(x, y, threshold=self.config.threshold)
-            return fit_cache[key]
-
         validation_rows = []
-        windows = [n for n in dict.fromkeys(self.config.prediction_windows) if n <= self.config.validation_cut]
+        incomplete_candidates = 0
+        windows = self.q3_windows()
+        common = self.config.q3_validation == "common"
+        shared = self._validation_sample(windows[0]) if common and windows else None
         for n in windows:
+            target_cycles, sample = shared if shared is not None else self._validation_sample(n)
+            # Reuse the three fitted curves within this window only.
+            fitted = []
+            for record, actual in sample:
+                x, y = self._window_series(record, n)
+                fits = fit_all_curves(x, y, threshold=self.config.threshold)
+                fitted.append((record, actual, fits))
             for method in ("linear", "power", "gpr"):
                 actual_all, predicted_all = [], []
                 eol_errors = []
                 cells = 0
-                for record in full_records:
-                    rows = record.rows
-                    truth_column = self._soh_column(rows)
-                    truth = {int(_num(row, "cycle")): _num(row, truth_column) for row in rows}
-                    fit = cached_fits(record, n).get(method)
-                    target_cycles = np.arange(n + 1, self.config.validation_end + 1)
+                complete = True
+                for record, actual, fits in fitted:
+                    fit = fits.get(method)
                     if fit is None:
-                        pred, eol_from_cut = np.full(len(target_cycles), np.nan), float("nan")
-                    else:
-                        pred, eol_from_cut = fit.predict(target_cycles), fit.eol
-                    actual = np.array([truth.get(int(c), np.nan) for c in target_cycles])
+                        if common:
+                            complete = False
+                            break
+                        continue
+                    pred = fit.predict(target_cycles)
                     valid = np.isfinite(actual) & np.isfinite(pred)
+                    if common and not np.array_equal(valid, np.isfinite(actual)):
+                        # A candidate cannot improve its rank by dropping hard targets.
+                        complete = False
+                        break
                     if not np.any(valid):
                         continue
                     cells += 1
                     actual_all.extend(actual[valid])
                     predicted_all.extend(pred[valid])
-                    # Compare against a full-trajectory GPR fit, even if raw SOH crossed the threshold.
                     full_fit = self.curve_fits.get(record.battery_id, {}).get("gpr")
-                    if full_fit is not None and np.isfinite(eol_from_cut) and np.isfinite(full_fit.eol):
-                        eol_errors.append(eol_from_cut - full_fit.eol)
-                a = np.asarray(actual_all); p = np.asarray(predicted_all)
-                if len(a):
-                    validation_rows.append({"window": n, "method": method, "n_points": len(a), "n_cells": cells,
-                                            "rmse": float(np.sqrt(np.mean((a - p) ** 2))),
-                                            "mae": float(np.mean(np.abs(a - p))),
-                                            "mape_pct": float(np.mean(np.abs((a - p) / np.maximum(np.abs(a), 1e-8))) * 100),
-                                            "r2": _r2(a, p),
-                                            "eol_proxy_mae": float(np.mean(np.abs(eol_errors))) if eol_errors else float("nan")})
+                    if full_fit is not None and np.isfinite(fit.eol) and np.isfinite(full_fit.eol):
+                        eol_errors.append(fit.eol - full_fit.eol)
+                if not complete:
+                    incomplete_candidates += 1
+                    continue
+                if not actual_all:
+                    continue
+                a, p = np.asarray(actual_all), np.asarray(predicted_all)
+                errors = np.abs(a - p)
+                validation_rows.append({
+                    "window": n, "method": method, "n_points": len(a), "n_cells": cells,
+                    "rmse": float(np.sqrt(np.mean(errors ** 2))),
+                    "mae": float(np.mean(errors)),
+                    "mape_pct": float(np.mean(errors / np.maximum(np.abs(a), 1e-8)) * 100),
+                    "r2": _r2(a, p),
+                    "eol_proxy_mae": float(np.mean(np.abs(eol_errors))) if eol_errors else float("nan"),
+                    "validation_mode": self.config.q3_validation,
+                    "validation_start": int(target_cycles[0]), "validation_end": int(target_cycles[-1]),
+                })
         if validation_rows:
             # Primary judge is trajectory RMSE; MAE is the tie-breaker.
             best = min(validation_rows, key=lambda row: (to_float(row["rmse"]), to_float(row["mae"])))
@@ -752,6 +802,7 @@ class BatteryPipeline:
                                               "eol_pred_severson_style": predicted})
         self.q3 = {"status": "ok", "validation": validation_rows, "selected_method": selected_method,
                    "selected_window": selected_window, "selected_validation": best,
+                   "validation_mode": self.config.q3_validation, "incomplete_candidates": incomplete_candidates,
                    "selection_source": "validation" if best else "fallback",
                    "n_test_predicted": len(test_records), "n_test_insufficient": insufficient,
                    "test_predictions": test_predictions, "early_feature_eol_predictions": severson_predictions,
@@ -1005,6 +1056,7 @@ class BatteryPipeline:
                            "eol_diagnostics": self.eol_diagnostics()},
                     "q2": {"status": self.q2.get("status")},
                     "q3": {key: self.q3[key] for key in ("selected_method", "selected_window", "selection_source",
+                                                          "validation_mode", "incomplete_candidates",
                                                           "n_test_predicted", "n_test_insufficient")},
                     "q4": {"status": self.q4.get("status"), "n_pareto": len(self.q4.get("pareto", []))}}
         (output / "manifest.json").write_text(json.dumps(_json_safe(manifest), ensure_ascii=False, indent=2), encoding="utf-8")

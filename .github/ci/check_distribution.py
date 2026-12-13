@@ -65,7 +65,7 @@ def check_commands() -> None:
             (sys.executable, "-I", "-m", "battery_modeling.additional_figures"),
         ):
             help_text = run(*command, "--help")
-            assert "--threshold" in help_text and "--q3-window" in help_text
+            assert all(opt in help_text for opt in ("--threshold", "--q3-window", "--q3-validation"))
         report = json.loads(run("battery-model", "--demo", "--check-input"))
         assert report["data_source"] == "synthetic_demo"
         assert (report["n_train"], report["n_test"], report["skipped_cycle_rows"]) == (
@@ -82,6 +82,12 @@ def check_commands() -> None:
             "n_validation_points": 5000,
         }
         assert preview == report
+        common = json.loads(run("battery-model", "--demo", "--q3-validation", "common", "--check-input"))
+        sample = common.pop("q3")
+        assert common == report
+        assert (sample["validation_start"], sample["validation_end"]) == (151, 200)
+        assert [r["window"] for r in sample["windows"]] == [50, 100, 125, 150]
+        assert {r["n_validation_points"] for r in sample["windows"]} == {2000}
         assert not list(Path(directory).iterdir())
 
 

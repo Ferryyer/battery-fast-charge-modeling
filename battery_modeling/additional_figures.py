@@ -233,13 +233,13 @@ def _figure_prediction_validation(pipeline: BatteryPipeline, directory: Path, da
     if count:
         ax.axhline(pooled, color=ACCENT, lw=1, label=f"按观测点 {pooled:.3f}")
     else:
-        ax.text(0.5, 0.5, "无有效验证点", transform=ax.transAxes, ha="center")
+        ax.text(0.5, 0.5, "区间覆盖率不可估计", transform=ax.transAxes, ha="center")
     horizon = f"{pipeline.config.validation_cut + 1}–{pipeline.config.validation_end}"
     ax.set(xlabel="非测试电池（按覆盖率排序）", ylabel=f"{horizon} 循环覆盖率", title=f"GPR 95% 区间校准（N={pipeline.q3['selected_window']}）")
     ax.set_ylim(-0.03, 1.04)
     ax.legend(loc="lower right")
     _panel(ax, "d")
-    fig.suptitle("Q3 验证逻辑｜轨迹误差、EoL 代理误差与预测区间覆盖率", fontsize=9, fontweight="bold")
+    fig.suptitle(f"Q3 {pipeline.config.q3_validation_label()}｜轨迹误差、EoL 代理与区间覆盖率", fontsize=9, fontweight="bold")
     fig.tight_layout(rect=(0, 0.04, 1, 0.95))
     _save(fig, directory, "fig_q3_prediction_reliability_and_eol_gap", data_source)
     return coverage
@@ -332,6 +332,7 @@ def export_additional_figures(pipeline: BatteryPipeline, directory: str | Path,
         "data_source": data_source,
         "eol_diagnostics": diag,
         "max_relative_effect_change": max_change,
+        "q3_validation": pipeline.config.q3_validation,
         "gpr_coverage": {"window": pipeline.q3["selected_window"], "n": count, "coverage": pooled},
         "archetype": "quantitative grid",
         "backend": "Python/matplotlib",
@@ -341,7 +342,7 @@ def export_additional_figures(pipeline: BatteryPipeline, directory: str | Path,
         "figures": {
             "fig_q1_robustness_and_model_disagreement": "三模型分歧和截断 SOH 后的 EoL 变化。",
             "fig_q2_batch_confounding_and_stability": "各批次样本构成和留一批次固定效应变化。",
-            "fig_q3_prediction_reliability_and_eol_gap": "截断验证的轨迹误差、EoL 代理误差和预测区间覆盖率。",
+            "fig_q3_prediction_reliability_and_eol_gap": f"{pipeline.config.q3_validation_label()}的轨迹误差、EoL 代理误差和预测区间覆盖率。",
             "fig_q4_sensitivity_feasibility_and_calibration": "代理寿命的 Sobol 指数、Pareto 候选与时间校准。",
         },
         "statistics": "LME 为批次随机截距；GPR 区间为均值±1.96σ；Sobol 使用 Jansen 估计。",
