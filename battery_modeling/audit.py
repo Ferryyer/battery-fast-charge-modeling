@@ -20,15 +20,14 @@ def _check(check_id: str, status: str, value: Any, criterion: str, detail: str) 
 
 
 def _gpr_coverage_by_battery(pipeline: BatteryPipeline) -> list[dict[str, Any]]:
+    """Fit through the selected Q3 window and assess the exported forecast horizon."""
+    window = (pipeline.q3 or pipeline.run_q3())["selected_window"]
     output = []
     for metric in pipeline.metrics:
         if metric["is_test"] or metric["end_cycle"] < pipeline.config.validation_end:
             continue
         record = pipeline.records[str(metric["battery_id"])]
-        train = [row for row in record.rows if to_float(row["cycle"]) <= pipeline.config.validation_cut]
-        column = pipeline._soh_column(train)
-        x = np.array([to_float(row["cycle"]) for row in train])
-        y = np.array([to_float(row[column]) for row in train])
+        x, y = pipeline._window_series(record, window)
         fit = fit_all_curves(x, y, threshold=pipeline.config.threshold).get("gpr")
         if fit is None:
             continue
@@ -41,8 +40,8 @@ def _gpr_coverage_by_battery(pipeline: BatteryPipeline) -> list[dict[str, Any]]:
         count = int(np.sum(valid))
         if count:
             covered = int(np.sum(np.abs(actual[valid] - mean[valid]) <= 1.96 * std[valid]))
-            output.append({"battery_id": metric["battery_id"], "coverage": covered / count,
-                           "n": count, "covered": covered})
+            output.append({"battery_id": metric["battery_id"], "window": window, "n_observations": len(x),
+                           "coverage": covered / count, "n": count, "covered": covered})
     return output
 
 
@@ -104,10 +103,18 @@ def run_adversarial_audit(pipeline: BatteryPipeline) -> list[dict[str, Any]]:
     checks.append(_check("permutation_repeatability", repeatability,
                          first.get("p_value"), "同一输入重复运行完全一致", "使用局部固定随机种子。"))
 
+    window = pipeline.q3["selected_window"]
+    skipped = pipeline.q3["n_test_insufficient"]
+    validated = pipeline.q3["selection_source"] == "validation"
+    checks.append(_check("q3_observation_window", "PASS" if validated and not skipped else "WARN",
+                         window, "有可用验证，且测试电池窗口内均有至少 3 个有效 SOH 观测",
+                         f"拟合截止第 {window} 循环。选择依据为{'截断验证' if validated else '默认回退'}。"
+                         f"观测不足而未预测的测试电池共 {skipped} 块。"))
+
     coverage, n_coverage = _pooled_coverage(_gpr_coverage_by_battery(pipeline))
     coverage_status = "PASS" if 0.85 <= coverage <= 0.99 else "WARN"
     checks.append(_check("gpr_95pct_coverage", coverage_status, coverage, "0.85–0.99",
-                         f"第 {pipeline.config.validation_cut + 1}–{pipeline.config.validation_end} 循环共 "
+                         f"拟合截止第 {window} 循环。第 {pipeline.config.validation_cut + 1}–{pipeline.config.validation_end} 循环共 "
                          f"{n_coverage} 个真值点。过低为欠覆盖，过高为过度保守。"))
 
     max_change, batch_changes = _leave_one_batch(pipeline)

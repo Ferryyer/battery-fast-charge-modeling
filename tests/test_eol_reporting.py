@@ -95,6 +95,8 @@ class EolReportingTests(unittest.TestCase):
             self.assertEqual(report["max_relative_effect_change"], audit["leave_one_batch_lme"]["value"])
             self.assertEqual(report["gpr_coverage"]["coverage"], audit["gpr_95pct_coverage"]["value"])
             self.assertEqual(report["gpr_coverage"]["n"], 14 * 35)
+            self.assertEqual(report["gpr_coverage"]["window"], pipeline.q3["selected_window"])
+            self.assertEqual(audit["q3_observation_window"]["value"], pipeline.q3["selected_window"])
             self.assertIn("0.981", report["reviewer_risk"])
             self.assertIn("spread>2%", report["reviewer_risk"])
             labels = {svg.name: "".join(ElementTree.parse(svg).getroot().itertext())
