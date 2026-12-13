@@ -93,6 +93,12 @@ class EolReportingTests(unittest.TestCase):
             report = json.loads((output / "FIGURE_CONTRACT_AND_QA.json").read_text(encoding="utf-8"))
             self.assertEqual(report["eol_diagnostics"]["n_raw_crossings"], audit["observed_eol_crossings"]["value"])
             self.assertEqual(report["max_relative_effect_change"], audit["leave_one_batch_lme"]["value"])
+            batch = report["batch_stability"]
+            self.assertEqual(batch["n_batches"], 4)
+            self.assertEqual(batch["completed"] + len(batch["skipped"]), 4)
+            if batch["skipped"]:
+                self.assertIsNone(report["max_relative_effect_change"])
+                self.assertEqual(audit["leave_one_batch_lme"]["status"], "WARN")
             self.assertEqual(report["gpr_coverage"]["coverage"], audit["gpr_95pct_coverage"]["value"])
             self.assertEqual(report["gpr_coverage"]["n"], 14 * 35)
             self.assertEqual(report["gpr_coverage"]["window"], pipeline.q3["selected_window"])

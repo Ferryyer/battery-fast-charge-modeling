@@ -99,6 +99,12 @@ Inspect `outputs/real/audit` (`Markdown`, `CSV`, `JSON`):
 - `FAIL` blocks reporting until data leakage or boundary violations are fixed.
 - `WARN` requires downgrading claim strength (e.g., proxy ranking rather than verified absolute EoL).
 
+Check `q1_weibull.csv` for each group's `fit_status` and `manifest.json` for
+`q2.status`. Withhold unsupported effects and confidence intervals. A failed
+batch omission leaves the overall sensitivity unknown even if other comparisons
+succeeded. Report how many omissions were usable and inspect the reasons in
+the audit or supplementary figure data.
+
 ## Methodological Invariants
 
 - **`IR=0` handling**: Treat `IR=0` as missing internal resistance while keeping valid `SOH` values.

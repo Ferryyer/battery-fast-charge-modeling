@@ -123,6 +123,22 @@ Raw downcrossings count each eligible cell once, excluding interpolated observat
 The spread denominator requires three finite model estimates and a positive median.
 Neither a raw crossing nor agreement with a fitted curve establishes physical lifetime.
 
+### 哪些效应可以报告 / When estimates are available
+
+先查 `manifest.json` 的 `q2.status`，再读系数表。固定效应矩阵含截距和五列特征。若某列恒定或可由其他列推出，模型无法区分所有系数。满秩也需要剩余自由度。单段充电（Q1 = 80%）只使用 C1，填入的 C2 不参与估计。单一批次会标明使用 OLS。
+
+| 状态或文件 | 如何解读 |
+| --- | --- |
+| `rank_deficient` / `no_residual_df` | 对照 `q2.design` 的秩、列数和剩余自由度。先检查样本数、策略差异、温度缺失或冗余列。 |
+| `constant_response` | 寿命极差不超过最大绝对值的 1e-12 倍。该容差只用于排除数值舍入误差。 |
+| `not_converged` / `invalid_fit` | 优化未收敛或估计无效。不要引用固定效应及其显著性。 |
+| `q1_weibull.csv` | 按策略看 `fit_status`。少于三项有限正寿命、寿命没有可分辨的变化或拟合无效时不提供分布参数。 |
+| `source_leave_one_batch_lme.csv` | 查看补充图中每次排除批次的状态。只有至少三个已知批次且所有排除均可估计时才报告总体最大变化。 |
+
+The model leaves effect tables empty when the full design cannot support inference. Check the status and sample counts. The within-batch permutation test is separate and needs a contrast within at least one batch. An unavailable result is neither a zero effect nor a p-value of one. The batch sensitivity check holds the original feature scaling fixed and retains valid individual comparisons if another omission fails. A successful fit alone cannot establish causality or validate physical lifetime.
+
+**旧结果复核 / Earlier results.** v0.3.0 及以前若样本过少、策略共线、单段 C2 与 C1 不一致、寿命几乎相同或批次无法完整复算，请用原始输入重跑模型、审计和补充图。For those cases, rerun Q1 and Q2 and review the audit and supplementary figures before citing earlier estimates.
+
 ### Q3 的观测与预测区间 / Q3 observation and forecast windows
 
 用 `--q3-window N` 固定截止循环。例如只用前 75 次循环拟合 Q3，再预测第 151–200 次循环。

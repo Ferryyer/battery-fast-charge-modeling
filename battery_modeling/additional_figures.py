@@ -15,12 +15,12 @@ import matplotlib.pyplot as plt
 import matplotlib.ticker as mticker
 import numpy as np
 
-from .audit import _gpr_coverage_by_battery, _leave_one_batch, _pooled_coverage
+from .audit import BatchStability, _gpr_coverage_by_battery, _leave_one_batch, _pooled_coverage
 from .figures import ACCENT, METHOD, NEUTRAL, PALE, SIGNAL, _panel, _policy_label, _stamp
 from .figures import _style as _base_style
 from .cli import add_model_arguments, model_config
 from .io import write_csv
-from .pipeline import BatteryPipeline, _json_safe
+from .pipeline import BatteryPipeline, Q2_REASONS, _json_safe
 
 
 figure_width_mm = 183
@@ -125,7 +125,7 @@ def _figure_eol_robustness(pipeline: BatteryPipeline, directory: Path, data_sour
 
 
 def _figure_batch_structure(pipeline: BatteryPipeline, directory: Path, data_source: str,
-                            changes: dict[str, float]) -> None:
+                            stability: BatchStability) -> None:
     fig, axes = plt.subplots(1, 3, figsize=(7.2047, 3.25), gridspec_kw={"width_ratios": [0.9, 1.4, 0.8]})
     policies = _policy_order(pipeline)
     batches = sorted({str(row["batch"]) for row in pipeline.metrics})
@@ -135,7 +135,7 @@ def _figure_batch_structure(pipeline: BatteryPipeline, directory: Path, data_sou
             matrix[policies.index(row["policy"]), batches.index(str(row["batch"]))] += 1
     ax = axes[0]
     cmap = mpl.colors.LinearSegmentedColormap.from_list("counts", ["#F4F7F8", PALE, SIGNAL])
-    image = ax.imshow(matrix, cmap=cmap, aspect="auto", vmin=0, vmax=max(int(matrix.max()), 1))
+    ax.imshow(matrix, cmap=cmap, aspect="auto", vmin=0, vmax=max(int(matrix.max()), 1))
     for i in range(matrix.shape[0]):
         for j in range(matrix.shape[1]):
             if matrix[i, j]:
@@ -173,10 +173,8 @@ def _figure_batch_structure(pipeline: BatteryPipeline, directory: Path, data_sou
     _panel(ax, "b")
 
     ax = axes[2]
-    if not changes:
-        ax.text(0.5, 0.5, "不可估计", transform=ax.transAxes, ha="center")
-    names = sorted(changes)
-    values = [changes[name] for name in names]
+    names = sorted(stability.changes)
+    values = [stability.changes[name] for name in names]
     bar_colors = [ACCENT if value > 2 else SIGNAL for value in values]
     ax.bar(range(len(names)), values, color=bar_colors, width=0.62)
     ax.axhline(2, color="#222222", ls="--", lw=0.8)
@@ -185,6 +183,15 @@ def _figure_batch_structure(pipeline: BatteryPipeline, directory: Path, data_sou
     ax.set_xticks(range(len(names)), names, rotation=28, ha="right")
     ax.set_xlabel("排除的批次")
     ax.set(ylabel="固定效应最大相对变化", title="留一批次敏感性")
+    if not names:
+        ax.clear()
+        ax.set_axis_off()
+        ax.set_title("留一批次不可估计")
+        ax.text(0.5, 0.5, Q2_REASONS[stability.status], ha="center", transform=ax.transAxes)
+    elif stability.skipped:
+        ax.set_title(f"仅完成 {len(names)}/{stability.n_batches} 个批次")
+    if names:
+        ax.margins(y=0.16)
     _panel(ax, "c")
     fig.suptitle("Q2 批次诊断｜样本构成与留一批次固定效应变化", fontsize=9, fontweight="bold")
     fig.tight_layout(rect=(0, 0.04, 1, 0.93))
@@ -317,21 +324,26 @@ def export_additional_figures(pipeline: BatteryPipeline, directory: str | Path,
     if not pipeline.q4:
         pipeline.run_all()
     target = Path(directory)
-    max_change, changes = _leave_one_batch(pipeline)
+    stability = _leave_one_batch(pipeline)
+    max_change = stability.maximum
     _figure_eol_robustness(pipeline, target, data_source)
-    _figure_batch_structure(pipeline, target, data_source, changes)
+    _figure_batch_structure(pipeline, target, data_source, stability)
     coverage = _figure_prediction_validation(pipeline, target, data_source)
     _figure_q4_decision_logic(pipeline, target, data_source)
     write_csv(target / "source_gpr_coverage_by_battery.csv", coverage)
     write_csv(target / "source_leave_one_batch_lme.csv",
-              [{"excluded_batch": batch, "max_relative_effect_change": value} for batch, value in changes.items()])
+              [{"excluded_batch": batch, "max_relative_effect_change": stability.changes.get(batch),
+                "status": stability.skipped.get(batch, "ok")}
+               for batch in sorted(stability.changes.keys() | stability.skipped.keys())])
     diag = pipeline.eol_diagnostics()
     pooled, count = _pooled_coverage(coverage)
-    change_label = f"{max_change:.3g}" if np.isfinite(max_change) else "不可估计"
+    change_label = f"{max_change:.3g}" if max_change is not None else "不可估计"
     contract = {
         "data_source": data_source,
         "eol_diagnostics": diag,
         "max_relative_effect_change": max_change,
+        "batch_stability": {"status": stability.status, "n_batches": stability.n_batches,
+                            "completed": len(stability.changes), "skipped": stability.skipped},
         "q3_validation": pipeline.config.q3_validation,
         "gpr_coverage": {"window": pipeline.q3["selected_window"], "n": count, "coverage": pooled},
         "archetype": "quantitative grid",
@@ -345,9 +357,9 @@ def export_additional_figures(pipeline: BatteryPipeline, directory: str | Path,
             "fig_q3_prediction_reliability_and_eol_gap": f"{pipeline.config.q3_validation_label()}的轨迹误差、EoL 代理误差和预测区间覆盖率。",
             "fig_q4_sensitivity_feasibility_and_calibration": "代理寿命的 Sobol 指数、Pareto 候选与时间校准。",
         },
-        "statistics": "LME 为批次随机截距；GPR 区间为均值±1.96σ；Sobol 使用 Jansen 估计。",
+        "statistics": "Q2 多批次采用随机截距，单批次采用 OLS。GPR 区间为均值±1.96σ。Sobol 使用 Jansen 估计。",
         "exclusions": "原始 SOH 排除插值点，每块至少两个有效观测。三模型分歧仅统计三者 EoL 均有效的电池。"
-                      "区间覆盖率按非测试电池的有效验证点汇总。留一批次拟合需要至少两个剩余批次。",
+                      "区间覆盖率按非测试电池的有效验证点汇总。每次排除后至少保留两个批次，设计满秩且剩余自由度为正。仅汇总所有排除均成功的结果。",
         "reviewer_risk": (
             f"原始 SOH 向下越过 {diag['threshold']:g} 的电池 {diag['n_raw_crossings']}/{diag['n_raw_eligible']} 块。"
             f"三模型 spread>{diag['spread_warning'] * 100:g}% 的电池 "

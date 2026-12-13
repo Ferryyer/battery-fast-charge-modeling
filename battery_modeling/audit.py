@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass, field
 import json
 from pathlib import Path
 from typing import Any
@@ -12,7 +13,7 @@ import numpy as np
 from .cli import add_model_arguments, model_config
 from .io import to_float, write_csv
 from .models import fit_all_curves, standardise
-from .pipeline import BatteryPipeline, _json_safe
+from .pipeline import BatteryPipeline, Q2_REASONS, _json_safe
 
 
 def _check(check_id: str, status: str, value: Any, criterion: str, detail: str) -> dict[str, Any]:
@@ -51,25 +52,48 @@ def _pooled_coverage(rows: list[dict[str, Any]]) -> tuple[float, int]:
     return (covered / total if total else float("nan")), total
 
 
-def _leave_one_batch(pipeline: BatteryPipeline) -> tuple[float, dict[str, float]]:
+@dataclass
+class BatchStability:
+    status: str
+    n_batches: int
+    changes: dict[str, float] = field(default_factory=dict)
+    skipped: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def maximum(self) -> float | None:
+        if self.status != "ok" or not self.changes or len(self.changes) != self.n_batches:
+            return None
+        return max(self.changes.values())
+
+
+def _leave_one_batch(pipeline: BatteryPipeline) -> BatchStability:
+    """Compare on a fixed scale. Never use a partial maximum for an all-batch check."""
     rows = pipeline._q2_rows()
-    if len({str(row.get("batch", "unknown")) for row in rows}) < 3:
-        return float("nan"), {}
+    batches = np.array([str(row.get("batch", "unknown")) for row in rows])
+    levels = sorted(set(map(str, batches)))
+    if "unknown" in levels:
+        return BatchStability("unknown_batch", len(levels))
+    if len(levels) < 3:
+        return BatchStability("insufficient_batches", len(levels))
     X, _ = pipeline._q2_design(rows)
     Xs, _, _ = standardise(X)
     design = np.column_stack([np.ones(len(rows)), Xs])
     y = np.array([to_float(row["eol_median"]) for row in rows])
-    batches = np.array([str(row.get("batch", "unknown")) for row in rows])
-    baseline = pipeline._random_intercept_lme(design, y, batches)["beta"]
-    changes = {}
-    for batch in sorted(set(batches)):
+    status, _, fit = pipeline._checked_q2_fit(design, y, batches)
+    if fit is None:
+        return BatchStability(status, len(levels))
+    baseline = fit["beta"][1:]
+    result = BatchStability("ok", len(levels))
+    for batch in levels:
         keep = batches != batch
-        if np.sum(keep) <= design.shape[1] or len(set(batches[keep])) < 2:
+        status, _, reduced = pipeline._checked_q2_fit(design[keep], y[keep], batches[keep])
+        if reduced is None:
+            result.status = "incomplete"
+            result.skipped[batch] = status
             continue
-        beta = pipeline._random_intercept_lme(design[keep], y[keep], batches[keep])["beta"]
-        relative = np.abs(beta[1:] - baseline[1:]) / np.maximum(np.abs(baseline[1:]), 1e-6)
-        changes[batch] = float(np.max(relative))
-    return (max(changes.values()) if changes else float("nan")), changes
+        relative = np.abs(reduced["beta"][1:] - baseline) / np.maximum(np.abs(baseline), 1e-6)
+        result.changes[batch] = float(np.max(relative))
+    return result
 
 
 def run_adversarial_audit(pipeline: BatteryPipeline) -> list[dict[str, Any]]:
@@ -93,6 +117,14 @@ def run_adversarial_audit(pipeline: BatteryPipeline) -> list[dict[str, Any]]:
     batches = sorted({str(row.get("batch", "unknown")) for row in pipeline.metrics})
     checks.append(_check("batch_alias_and_levels", "PASS" if len(batches) > 1 and "unknown" not in batches else "FAIL",
                          len(batches), "> 1 且无 unknown", f"识别批次：{', '.join(batches)}。"))
+    q2 = pipeline.q2
+    design = q2.get("design")
+    dimensions = (f"固定效应矩阵秩 {design['rank']}/{design['columns']}，剩余自由度 {design['residual_df']}。"
+                  if design else "")
+    fit_label = q2.get("lme", {}).get("implementation") or Q2_REASONS.get(q2["status"])
+    checks.append(_check("q2_fixed_effects", "PASS" if q2["status"] == "ok" else "WARN", q2["n"],
+                         "设计满秩、剩余自由度为正且拟合有效",
+                         f"可用样本 {q2['n']}。{dimensions}{fit_label}。"))
     q2_rows = pipeline._q2_rows()
     q2_target = np.array([row["eol_median"] for row in q2_rows])
     first = pipeline._permutation_group_test(q2_rows, q2_target)
@@ -100,8 +132,11 @@ def run_adversarial_audit(pipeline: BatteryPipeline) -> list[dict[str, Any]]:
     repeatability = "PASS" if first == second else "FAIL"
     if not np.isfinite(first.get("p_value", np.nan)):
         repeatability = "WARN"
+    notes = {"no_within_batch_contrast": "没有可在批次内交换的策略标签。",
+             "constant_response": "模型寿命没有可分辨的差异。"}
     checks.append(_check("permutation_repeatability", repeatability,
-                         first.get("p_value"), "同一输入重复运行完全一致", "使用局部固定随机种子。"))
+                         first.get("p_value"), "同一输入重复运行完全一致",
+                         notes.get(first.get("reason"), "使用局部固定随机种子。")))
 
     window = pipeline.q3["selected_window"]
     skipped = pipeline.q3["n_test_insufficient"]
@@ -123,10 +158,18 @@ def run_adversarial_audit(pipeline: BatteryPipeline) -> list[dict[str, Any]]:
                          f"拟合截止第 {window} 循环。第 {pipeline.config.validation_cut + 1}–{pipeline.config.validation_end} 循环共 "
                          f"{n_coverage} 个可评估点。{coverage_note}"))
 
-    max_change, batch_changes = _leave_one_batch(pipeline)
-    stability_status = "PASS" if max_change <= 2 else "WARN"
-    checks.append(_check("leave_one_batch_lme", stability_status, max_change, "最大相对变化 ≤ 2",
-                         "各批次：" + json.dumps(batch_changes, ensure_ascii=False)))
+    stability = _leave_one_batch(pipeline)
+    maximum = stability.maximum
+    passed = maximum is not None and maximum <= 2
+    detail = f"完成 {len(stability.changes)}/{stability.n_batches} 个批次。"
+    if stability.status != "ok":
+        detail += Q2_REASONS[stability.status] + "。"
+    if stability.skipped:
+        detail += "不可估计的批次 " + json.dumps(stability.skipped, ensure_ascii=False) + "。"
+    if stability.changes:
+        detail += "有效结果 " + json.dumps(stability.changes, ensure_ascii=False)
+    checks.append(_check("leave_one_batch_lme", "PASS" if passed else "WARN", maximum,
+                         "全部批次可估计且最大相对变化 ≤ 2", detail))
 
     diagnostics = pipeline.eol_diagnostics()
     high_spread = diagnostics["n_high_spreads"]
@@ -178,8 +221,11 @@ def write_audit_report(output_dir: str | Path, checks: list[dict[str, Any]]) -> 
     )
     lines = ["# 对抗性检验报告", "", "| 检查 | 状态 | 数值 | 判据 |", "|---|---:|---:|---|"]
     for row in checks:
-        value = row["value"]
-        shown = f"{value:.6g}" if isinstance(value, float) else str(value)
+        value = _json_safe(row["value"])
+        if value is None:
+            shown = "不可估计"
+        else:
+            shown = f"{value:.6g}" if isinstance(value, float) else str(value)
         lines.append(f"| {row['check']} | {row['status']} | {shown} | {row['criterion']} |")
     lines.extend(["", "## 解释", ""])
     lines.extend(f"- **{row['check']} ({row['status']})**：{row['detail']}" for row in checks)
