@@ -40,7 +40,7 @@ battery-model --demo --check-input
 To install the release wheel, verify its SHA-256 digest and run the following commands from the download directory.
 
 ```sh
-python -m pip install ./battery_fast_charge_modeling-0.2.0-py3-none-any.whl
+python -m pip install ./battery_fast_charge_modeling-0.3.0-py3-none-any.whl
 battery-model --demo --check-input
 ```
 
@@ -124,6 +124,31 @@ The spread denominator requires three finite model estimates and a positive medi
 Neither a raw crossing nor agreement with a fitted curve establishes physical lifetime.
 
 ### Q3 的观测与预测区间 / Q3 observation and forecast windows
+
+用 `--q3-window N` 固定截止循环。例如只用前 75 次循环拟合 Q3，再预测第 151–200 次循环。
+Use the same `--q3-window N` on the model, audit and supplementary figure commands. Without it,
+the CLI compares the default cutoffs of 50, 100, 125 and 150.
+
+```sh
+battery-model --demo --q3-window 75 --check-input
+battery-model --demo --q3-window 75 --output-dir outputs/demo-75 --permutations 200
+```
+
+第一条命令只检查输入。输出的 `q3` 字段示例如下。The preview counts eligible cells and
+available validation targets before fitting. It writes no files.
+
+```json
+{
+  "window": 75,
+  "n_test_ready": 9,
+  "n_test_insufficient": 0,
+  "n_validation_cells": 40,
+  "n_validation_points": 5000
+}
+```
+
+指定 N 后只在该窗口比较模型。N 是 1–150 的整数。此参数不修改训练测试分组，也不放宽第 150 次循环后的测试数据禁令。
+在这个例子中，验证点数统计训练电池在第 76–200 次循环中的有效观测。测试预测仍从第 151 次开始。
 
 **旧结果复核。** v0.2.0 及更早版本可能用全部已提供的测试观测做预测。若选中的 N 早于最后一次观测，或训练轨迹中间有缺测，请用原始输入重跑 Q3、审计和图表。
 

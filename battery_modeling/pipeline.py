@@ -207,6 +207,33 @@ class BatteryPipeline:
             "n_inferred_test": sum(cell["split_inferred"] and cell["is_test"] for cell in cells),
         }
 
+    def q3_window_summary(self, window: int) -> dict[str, int]:
+        """Count usable test prefixes and validation points without fitting or exporting."""
+        if not self.records:
+            raise ValueError("load a valid cycle table before checking the window")
+        if (isinstance(window, bool) or not isinstance(window, (int, np.integer))
+                or not 1 <= window <= self.config.validation_cut):
+            raise ValueError("Q3 window must be a positive cycle up to validation_cut")
+        window = int(window)
+        counts = {"window": window, "n_test_ready": 0, "n_test_insufficient": 0,
+                  "n_validation_cells": 0, "n_validation_points": 0}
+        for record in self.records.values():
+            x, _ = self._window_series(record, window)
+            if record.metadata["is_test"]:
+                counts["n_test_ready" if len(x) >= 3 else "n_test_insufficient"] += 1
+                continue
+            if len(x) < 3:
+                continue
+            column = self._soh_column(record.rows)
+            observed = [row["cycle"] for row in record.rows if np.isfinite(row[column])]
+            if observed[-1] < self.config.validation_end:
+                continue
+            points = sum(window < cycle <= self.config.validation_end for cycle in observed)
+            if points:
+                counts["n_validation_cells"] += 1
+                counts["n_validation_points"] += points
+        return counts
+
     def _merge_metadata(self) -> None:
         by_id = {}
         for meta in self.summary:

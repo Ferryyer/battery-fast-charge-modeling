@@ -9,10 +9,10 @@ from typing import Any
 
 import numpy as np
 
-from .cli import add_threshold_argument
+from .cli import add_model_arguments, model_config
 from .io import to_float, write_csv
 from .models import fit_all_curves, standardise
-from .pipeline import BatteryPipeline, PipelineConfig, _json_safe
+from .pipeline import BatteryPipeline, _json_safe
 
 
 def _check(check_id: str, status: str, value: Any, criterion: str, detail: str) -> dict[str, Any]:
@@ -183,13 +183,13 @@ def write_audit_report(output_dir: str | Path, checks: list[dict[str, Any]]) -> 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run adversarial checks against Q1-Q4 conclusions.")
-    add_threshold_argument(parser)
+    add_model_arguments(parser)
     parser.add_argument("--cycle-train", type=Path, required=True)
     parser.add_argument("--battery-summary", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, default=Path("outputs/audit"))
     parser.add_argument("--permutations", type=int, default=1000)
     args = parser.parse_args(argv)
-    config = PipelineConfig(threshold=args.threshold, permutation_count=max(1, args.permutations))
+    config = model_config(args)
     pipeline = BatteryPipeline(config).load(args.cycle_train, args.battery_summary)
     checks = run_adversarial_audit(pipeline)
     write_audit_report(args.output_dir, checks)
