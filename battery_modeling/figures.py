@@ -15,6 +15,8 @@ from matplotlib import font_manager
 import matplotlib.pyplot as plt
 import numpy as np
 
+from .pipeline import Q2_REASONS
+
 
 METHOD = {"linear": ("线性", "#5B6573", "o"),
           "power": ("幂律", "#C15F3C", "s"),
@@ -187,7 +189,18 @@ def _q2(pipeline: Any, directory: Path, data_source: str) -> None:
     ax.axvline(0, color="#222222", ls="--", lw=0.7)
     ax.set_yticks(y)
     ax.set_yticklabels([labels.get(row["feature"], row["feature"]) for row in effects])
-    ax.set(xlabel="标准化固定效应（EoL 循环数 / 1 SD）", title="批次随机截距 LME：固定效应与 95% CI")
+    estimator = pipeline.q2.get("lme", {}).get("implementation", "")
+    label = "单一批次 OLS" if "OLS" in estimator else "批次随机截距 LME"
+    ax.set(xlabel="标准化固定效应（EoL 循环数 / 1 SD）", title=f"{label} 固定效应与 95% CI")
+    if not effects:
+        ax.clear()
+        ax.set_axis_off()
+        ax.set_title("固定效应不可估计")
+        ax.text(0.5, 0.54, Q2_REASONS[pipeline.q2["status"]], ha="center", transform=ax.transAxes)
+        design = pipeline.q2.get("design")
+        if design:
+            ax.text(0.5, 0.4, f"秩 {design['rank']}/{design['columns']}，剩余自由度 {design['residual_df']}",
+                    ha="center", transform=ax.transAxes)
     _panel(ax, "a")
 
     ax = axes[1]
@@ -202,6 +215,11 @@ def _q2(pipeline: Any, directory: Path, data_source: str) -> None:
     ax.set(xlabel="方差膨胀因子 VIF", title="共线性诊断")
     for bar, value in zip(bars, values):
         ax.text(value, bar.get_y() + bar.get_height() / 2, f" {value:.1f}", va="center", fontsize=6)
+    if not vif:
+        ax.clear()
+        ax.set_axis_off()
+        ax.set_title("共线性诊断")
+        ax.text(0.5, 0.5, "未报告 VIF", ha="center", transform=ax.transAxes)
     _panel(ax, "b")
     test = pipeline.q2.get("group_test", {})
     p_value = test.get("p_value", np.nan)
@@ -355,7 +373,8 @@ def export_nature_figures(pipeline: Any, directory: str | Path, data_source: str
         "- 图型：定量网格；Q1–Q4 各图均有主证据与验证/诊断证据。\n"
         f"- 最终宽度：183 mm（双栏）；绘图字体：{family}。\n"
         "- 导出：可编辑 SVG/PDF，300 dpi PNG，600 dpi TIFF。\n"
-        "- 区间：LME 为正态近似 95% CI；GPR 阴影为均值 ±1.96 个预测标准差。\n"
+        f"- Q2 状态 {pipeline.q2['status']}。固定效应区间采用正态近似，单批次采用 OLS。\n"
+        "- GPR 阴影为均值 ±1.96 个预测标准差。\n"
         "- 完整定量源数据位于上一级输出目录的 CSV/JSON 文件。\n"
         f"- 模型 EoL 使用 SOH={pipeline.config.threshold:g}。原始 SOH 越过阈值不能单独验证绝对寿命。\n"
         f"- Q3 {pipeline.config.q3_validation_label()}，拟合截止第 {pipeline.q3['selected_window']} 循环。窗口内有效观测不足的测试电池共 "

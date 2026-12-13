@@ -33,6 +33,8 @@ class PipelineSmokeTest(unittest.TestCase):
             self.assertTrue((output / "q4_recommendation.json").exists())
             self.assertTrue((output / "figures" / "fig_q4_calibration_and_pareto.svg").exists())
             manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["q2"]["design"], {"rank": 6, "columns": 6, "residual_df": 43})
+            self.assertEqual(manifest["q2"]["implementation"], "random-intercept ML/GLS")
             self.assertEqual(manifest["q3"]["selection_source"], "validation")
             self.assertEqual(manifest["q3"]["n_test_predicted"], 9)
             self.assertEqual(manifest["q3"]["n_test_insufficient"], 0)

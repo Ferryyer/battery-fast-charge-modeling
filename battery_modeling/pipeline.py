@@ -122,6 +122,24 @@ def _json_safe(value: Any) -> Any:
     return value
 
 
+def _constant_lifetimes(values: np.ndarray) -> bool:
+    """Ignore relative differences at 1e-12 from extrapolating numerically identical curves."""
+    return bool(np.ptp(values) <= 1e-12 * np.max(np.abs(values)))
+
+
+Q2_REASONS = {
+    "insufficient_strategy_covariates": "可用策略样本不足",
+    "rank_deficient": "固定效应设计矩阵不满秩",
+    "no_residual_df": "没有剩余自由度",
+    "constant_response": "模型寿命没有变化",
+    "not_converged": "拟合未收敛",
+    "invalid_fit": "拟合或不确定度无效",
+    "unknown_batch": "缺少批次信息",
+    "insufficient_batches": "可用批次不足三个",
+    "incomplete": "部分批次排除后无法估计",
+}
+
+
 class BatteryPipeline:
     def __init__(self, config: PipelineConfig | None = None):
         self.config = config or PipelineConfig()
@@ -476,17 +494,23 @@ class BatteryPipeline:
             eol = np.array([to_float(row.get("eol_median")) for row in rows])
             eol = eol[np.isfinite(eol) & (eol > 0)]
             record = {"policy": policy, "n": int(len(eol)), "small_n": bool(len(eol) < 4)}
-            if len(eol) >= 3:
+            if len(eol) < 3:
+                record["fit_status"] = "insufficient_samples"
+            elif _constant_lifetimes(eol):
+                record["fit_status"] = "constant_response"
+            else:
                 try:
-                    shape, _, scale = stats.weibull_min.fit(eol, floc=0)
-                    record.update({
-                        "weibull_shape": float(shape),
-                        "weibull_scale": float(scale),
-                        "weibull_median": float(scale * math.log(2) ** (1.0 / shape)),
-                        "weibull_mean": float(scale * math.gamma(1.0 + 1.0 / shape)),
-                    })
-                except (ValueError, FloatingPointError):
-                    pass
+                    shape, _, scale = map(float, stats.weibull_min.fit(eol, floc=0))
+                    if not all(math.isfinite(x) and x > 0 for x in (shape, scale)):
+                        raise ValueError("invalid Weibull parameters")
+                    median = scale * math.log(2) ** (1.0 / shape)
+                    mean = scale * math.gamma(1.0 + 1.0 / shape)
+                    if not all(math.isfinite(x) and x > 0 for x in (median, mean)):
+                        raise ValueError("invalid Weibull summary")
+                    record.update({"fit_status": "ok", "weibull_shape": shape, "weibull_scale": scale,
+                                   "weibull_median": median, "weibull_mean": mean})
+                except (ValueError, FloatingPointError, OverflowError, stats.FitError):
+                    record["fit_status"] = "invalid_fit"
             output.append(record)
         return output
 
@@ -495,12 +519,10 @@ class BatteryPipeline:
         q1 = np.array([_num(r, "q1") for r in rows])
         c2 = np.array([_num(r, "c2") for r in rows])
         tavg = np.array([_num(r, "mean_tavg") for r in rows])
-        q = np.where(q1 > 1, q1 / 100.0, q1)
-        c1_eff = np.where(np.isfinite(c1), c1, c2)
-        c2_eff = np.where(np.isfinite(c2), c2, c1)
-        cavg = 0.8 / np.maximum(q / np.maximum(c1_eff, 1e-8) + (0.8 - q) / np.maximum(c2_eff, 1e-8), 1e-8)
+        # _q2_rows has already normalized Q1 and replaced unused single-stage C2.
+        cavg = 0.8 / np.maximum(q1 / np.maximum(c1, 1e-8) + (0.8 - q1) / np.maximum(c2, 1e-8), 1e-8)
         # high_SOC_share=(0.8-Q1)/0.8 is exactly collinear with Q1 and is omitted.
-        X = np.column_stack([c1_eff, q, c2_eff, cavg,
+        X = np.column_stack([c1, q1, c2, cavg,
                              np.nan_to_num(tavg, nan=np.nanmedian(tavg) if np.any(np.isfinite(tavg)) else 0.0)])
         return X, ["C1", "Q1_fraction", "C2", "C_avg", "Tavg"]
 
@@ -552,9 +574,39 @@ class BatteryPipeline:
                 "sigma_e": sigma_e, "sigma_batch": sigma_b, "converged": bool(result.success),
                 "method": "random-intercept ML/GLS", "optimizer_message": str(result.message)}
 
+    def _checked_q2_fit(
+        self, design: np.ndarray, y: np.ndarray, batches: np.ndarray
+    ) -> tuple[str, dict[str, int], dict[str, Any] | None]:
+        """Check the unregularized design before fitting a full or reduced sample."""
+        rank = int(np.linalg.matrix_rank(design))
+        stats = {"rank": rank, "columns": design.shape[1], "residual_df": len(y) - rank}
+        if rank < design.shape[1]:
+            return "rank_deficient", stats, None
+        if len(y) <= rank:
+            return "no_residual_df", stats, None
+        if _constant_lifetimes(y):
+            return "constant_response", stats, None
+        try:
+            fit = self._random_intercept_lme(design, y, batches)
+        except (np.linalg.LinAlgError, FloatingPointError):
+            return "invalid_fit", stats, None
+        if not fit["converged"]:
+            return "not_converged", stats, None
+        if (not all(np.all(np.isfinite(fit[k])) for k in ("beta", "covariance", "residual"))
+                or np.any(np.diag(fit["covariance"])[1:] <= 0)):
+            return "invalid_fit", stats, None
+        return "ok", stats, fit
+
     def _q2_rows(self) -> list[dict[str, Any]]:
-        return [r for r in self.metrics if np.isfinite(to_float(r.get("eol_median")))
-                and self._normalise_strategy(r.get("c1"), r.get("q1"), r.get("c2")) is not None]
+        rows = []
+        for row in self.metrics:
+            if not np.isfinite(to_float(row.get("eol_median"))):
+                continue
+            strategy = self._normalise_strategy(row.get("c1"), row.get("q1"), row.get("c2"))
+            if strategy is not None:
+                c1, q1, c2 = strategy
+                rows.append({**row, "c1": c1, "q1": q1, "c2": c2})
+        return rows
 
     def run_q2(self) -> dict[str, Any]:
         if not self.metrics:
@@ -567,7 +619,18 @@ class BatteryPipeline:
             return self.q2
         X, names = self._q2_design(rows)
         y = np.array([to_float(r["eol_median"]) for r in rows])
-        Xs, mean, scale = standardise(X)
+        Xs, _, _ = standardise(X)
+        batches = np.array([str(r.get("batch", "unknown")) for r in rows])
+        X_lme = np.column_stack([np.ones(len(rows)), Xs])
+        status, diagnostics, lme_fit = self._checked_q2_fit(X_lme, y, batches)
+        # The permutation test compares policy groups without using the fixed-effect coefficients.
+        group_test = self._permutation_group_test(rows, y)
+        self.q2 = {"status": status, "n": len(rows), "feature_names": names,
+                   "n_excluded_missing_strategy": n_finite - len(rows), "design": diagnostics,
+                   "vif": [], "effects": [], "group_test": group_test}
+        if lme_fit is None:
+            return self.q2
+
         vif = []
         for j, name in enumerate(names):
             target = Xs[:, j]
@@ -576,13 +639,7 @@ class BatteryPipeline:
             beta, *_ = np.linalg.lstsq(design, target, rcond=None)
             r2 = _r2(target, design @ beta)
             vif.append({"feature": name, "vif": float(1.0 / max(1.0 - r2, 1e-8))})
-        batches = np.array([str(r.get("batch", "unknown")) for r in rows])
-        unique_batches = list(dict.fromkeys(batches))
-        X_lme = np.column_stack([np.ones(len(rows)), Xs])
-        lme_fit = self._random_intercept_lme(X_lme, y, batches)
         beta, cov, residual = lme_fit["beta"], lme_fit["covariance"], lme_fit["residual"]
-        pred = y - residual
-        sigma = float(lme_fit["sigma_e"])
         se = np.sqrt(np.maximum(np.diag(cov), 0.0))
         effects = []
         p_values = []
@@ -603,23 +660,29 @@ class BatteryPipeline:
             qvals[index] = running
         for row, qval in zip(effects, qvals):
             row["bh_fdr_q"] = float(qval)
-        group_test = self._permutation_group_test(rows, y)
         elastic = elastic_net_coordinate_descent(Xs, y, alpha=0.05, l1_ratio=0.5)
-        self.q2 = {"status": "ok", "n": len(rows), "feature_names": names,
-                   "n_excluded_missing_strategy": n_finite - len(rows),
-                   "vif": vif, "effects": effects, "elastic_net_std_coefficients": dict(zip(names, map(float, elastic))),
-                   "group_test": group_test, "lme": {"random_intercept_group": "batch", "batch_levels": unique_batches,
-                           "rmse": float(np.sqrt(np.mean(residual**2))), "converged": lme_fit["converged"],
-                           "sigma_e": lme_fit["sigma_e"], "sigma_batch": lme_fit["sigma_batch"],
-                           "implementation": lme_fit["method"], "optimizer_message": lme_fit.get("optimizer_message")}}
+        self.q2.update({
+            "vif": vif, "effects": effects, "elastic_net_std_coefficients": dict(zip(names, map(float, elastic))),
+            "lme": {"random_intercept_group": "batch", "batch_levels": list(dict.fromkeys(batches)),
+                    "rmse": float(np.sqrt(np.mean(residual**2))), "converged": lme_fit["converged"],
+                    "sigma_e": lme_fit["sigma_e"], "sigma_batch": lme_fit["sigma_batch"],
+                    "implementation": lme_fit["method"], "optimizer_message": lme_fit.get("optimizer_message")},
+        })
         return self.q2
 
     def _permutation_group_test(self, rows: list[dict[str, Any]], y: np.ndarray) -> dict[str, Any]:
         labels = np.array([str(r.get("policy", "unknown")) for r in rows])
         batches = np.array([str(r.get("batch", "unknown")) for r in rows])
         unique = np.unique(labels)
-        if len(unique) < 2:
-            return {"method": "permutation_anova", "p_value": float("nan"), "groups": int(len(unique))}
+        if not any(len(set(labels[batches == b])) > 1 for b in np.unique(batches)):
+            reason = "no_within_batch_contrast"
+        elif _constant_lifetimes(y):
+            reason = "constant_response"
+        else:
+            reason = None
+        if reason:
+            return {"method": "batch-stratified permutation ANOVA", "p_value": float("nan"),
+                    "groups": int(len(unique)), "reason": reason}
         grand = float(np.mean(y))
         observed = sum(np.sum(labels == group) * (np.mean(y[labels == group]) - grand) ** 2 for group in unique)
         greater = 0
@@ -1054,7 +1117,9 @@ class BatteryPipeline:
                     "config": _json_safe(self.config.__dict__),
                     "q1": {"n_batteries": len(self.metrics), "n_policies": len(self.q1.get("policy_summary", [])),
                            "eol_diagnostics": self.eol_diagnostics()},
-                    "q2": {"status": self.q2.get("status")},
+                    "q2": {"status": self.q2["status"], "n": self.q2["n"], "design": self.q2.get("design"),
+                           "n_excluded_missing_strategy": self.q2["n_excluded_missing_strategy"],
+                           "implementation": self.q2.get("lme", {}).get("implementation")},
                     "q3": {key: self.q3[key] for key in ("selected_method", "selected_window", "selection_source",
                                                           "validation_mode", "incomplete_candidates",
                                                           "n_test_predicted", "n_test_insufficient")},
