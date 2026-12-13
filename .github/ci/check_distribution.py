@@ -20,7 +20,7 @@ def check_artifacts() -> None:
         package.version
         == json.loads((ROOT / plugin).read_text(encoding="utf-8"))["version"]
     )
-    assert package.metadata["License-Expression"] == "PolyForm-Noncommercial-1.0.0"
+    assert package.metadata["License-Expression"] == "MIT"
     assert package.metadata.get_all("License-File") == ["LICENSE"]
     installed = [
         p for p in package.files or () if p.as_posix().endswith("/licenses/LICENSE")
