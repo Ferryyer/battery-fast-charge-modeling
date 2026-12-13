@@ -42,6 +42,19 @@ battery-model --demo --output-dir outputs/demo --permutations 200
 
 All generated figures carry a synthetic-demo watermark and must never be cited as real cell evidence.
 
+To fix the Q3 observation cutoff, preview the available data first.
+
+```sh
+battery-model --demo --q3-window 75 --check-input
+```
+
+The `q3` object counts usable prefixes and held-out validation targets. Use the same
+`--q3-window N` on the model, audit and supplementary figure commands. N ranges from
+1 to 150. The test forecast remains at cycles 151–200. Check `n_test_insufficient`
+and `selection_source` in the model manifest before interpreting Q3. A fallback fit lacks
+validation evidence. Rerun results from v0.2.0 or earlier if the selected cutoff preceded
+the final test observation or a training trajectory had gaps.
+
 ### 2. Modeling User Cycle & Policy Data
 
 Start with a read-only split check. Review inferred train/test counts, skipped cycles and

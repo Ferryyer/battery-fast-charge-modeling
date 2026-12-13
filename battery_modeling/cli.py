@@ -10,14 +10,31 @@ from .demo import make_demo_data
 from .pipeline import BatteryPipeline, PipelineConfig, soh_threshold
 
 
-def add_threshold_argument(parser: argparse.ArgumentParser) -> None:
+def q3_window(value: str) -> int:
+    cutoff = int(value)
+    if not 1 <= cutoff <= PipelineConfig.validation_cut:
+        raise argparse.ArgumentTypeError(f"Q3 window must be between 1 and {PipelineConfig.validation_cut}")
+    return cutoff
+
+
+def add_model_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--threshold", type=soh_threshold, default=PipelineConfig.threshold,
                         help="EoL SOH fraction in (0, 1] (default: %(default)s)")
+    parser.add_argument("--q3-window", type=q3_window, metavar="N",
+                        help="fit Q3 through cycle N (1–150), keeping the forecast at cycles 151–200")
+
+
+def model_config(args: argparse.Namespace) -> PipelineConfig:
+    return PipelineConfig(
+        threshold=args.threshold,
+        prediction_windows=(args.q3_window,) if args.q3_window is not None else PipelineConfig.prediction_windows,
+        permutation_count=max(1, getattr(args, "permutations", PipelineConfig.permutation_count)),
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Run Q1-Q4 fast-charging battery modeling.")
-    add_threshold_argument(parser)
+    add_model_arguments(parser)
     parser.add_argument("--cycle-train", type=Path, help="cycle_train CSV/TSV/JSON/XLSX")
     parser.add_argument("--battery-summary", type=Path, help="battery_summary CSV/TSV/JSON/XLSX")
     parser.add_argument("--output-dir", type=Path, default=Path("outputs"))
@@ -39,14 +56,17 @@ def main(argv: list[str] | None = None) -> int:
         cycle_train, summary = args.cycle_train, args.battery_summary
     else:
         raise SystemExit("Provide --cycle-train and optionally --battery-summary, or use --demo.")
-    config = PipelineConfig(threshold=args.threshold, permutation_count=max(args.permutations, 1))
+    config = model_config(args)
     source = "synthetic_demo" if args.demo else "user_provided"
     try:
         pipeline = BatteryPipeline(config).load(cycle_train, summary)
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
     if args.check_input:
-        print(json.dumps({"data_source": source, **pipeline.input_summary()}, ensure_ascii=False, indent=2))
+        report = {"data_source": source, **pipeline.input_summary()}
+        if args.q3_window is not None:
+            report["q3"] = pipeline.q3_window_summary(args.q3_window)
+        print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0
     result_dir = pipeline.export(args.output_dir, data_source=source)
     manifest = json.loads((result_dir / "manifest.json").read_text(encoding="utf-8"))

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "battery-fast-charge-modeling"
-version = "0.2.0"
+version = "0.3.0"
 description = "Check battery train/test splits, model SOH degradation, and audit fast-charge lifetime estimates."
 readme = "README.md"
 requires-python = ">=3.10"

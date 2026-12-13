@@ -18,9 +18,9 @@ import numpy as np
 from .audit import _gpr_coverage_by_battery, _leave_one_batch, _pooled_coverage
 from .figures import ACCENT, METHOD, NEUTRAL, PALE, SIGNAL, _panel, _policy_label, _stamp
 from .figures import _style as _base_style
-from .cli import add_threshold_argument
+from .cli import add_model_arguments, model_config
 from .io import write_csv
-from .pipeline import BatteryPipeline, PipelineConfig, _json_safe
+from .pipeline import BatteryPipeline, _json_safe
 
 
 figure_width_mm = 183
@@ -362,12 +362,12 @@ def export_additional_figures(pipeline: BatteryPipeline, directory: str | Path,
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Generate additional Chinese Nature-style battery figures.")
-    add_threshold_argument(parser)
+    add_model_arguments(parser)
     parser.add_argument("--cycle-train", type=Path, required=True)
     parser.add_argument("--battery-summary", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     args = parser.parse_args(argv)
-    pipeline = BatteryPipeline(PipelineConfig(threshold=args.threshold)).load(args.cycle_train, args.battery_summary)
+    pipeline = BatteryPipeline(model_config(args)).load(args.cycle_train, args.battery_summary)
     pipeline.run_all()
     export_additional_figures(pipeline, args.output_dir)
     return 0

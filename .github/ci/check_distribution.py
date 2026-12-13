@@ -59,11 +59,13 @@ def check_commands() -> None:
                 args, cwd=directory, text=True, encoding="utf-8"
             )
 
-        assert "--threshold" in run("battery-model", "--help")
-        assert "--threshold" in run("battery-audit", "--help")
-        assert "--threshold" in run(
-            sys.executable, "-I", "-m", "battery_modeling.additional_figures", "--help"
-        )
+        for command in (
+            ("battery-model",),
+            ("battery-audit",),
+            (sys.executable, "-I", "-m", "battery_modeling.additional_figures"),
+        ):
+            help_text = run(*command, "--help")
+            assert "--threshold" in help_text and "--q3-window" in help_text
         report = json.loads(run("battery-model", "--demo", "--check-input"))
         assert report["data_source"] == "synthetic_demo"
         assert (report["n_train"], report["n_test"], report["skipped_cycle_rows"]) == (
@@ -71,7 +73,16 @@ def check_commands() -> None:
             9,
             0,
         )
-        assert not (Path(directory) / "outputs").exists()
+        preview = json.loads(run("battery-model", "--demo", "--q3-window", "75", "--check-input"))
+        assert preview.pop("q3") == {
+            "window": 75,
+            "n_test_ready": 9,
+            "n_test_insufficient": 0,
+            "n_validation_cells": 40,
+            "n_validation_points": 5000,
+        }
+        assert preview == report
+        assert not list(Path(directory).iterdir())
 
 
 if __name__ == "__main__":
