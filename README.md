@@ -7,7 +7,7 @@
 Check cell-level train/test splits, compare linear, power-law and Gaussian process models,
 and audit fast-charge lifetime estimates from local cycle data.
 
-[下载与版本说明 / Releases](https://github.com/Ferryyer/battery-fast-charge-modeling/releases) · [PolyForm Noncommercial 1.0.0](https://github.com/Ferryyer/battery-fast-charge-modeling/blob/main/LICENSE)
+[下载与版本说明 / Releases](https://github.com/Ferryyer/battery-fast-charge-modeling/releases) · [MIT License](https://github.com/Ferryyer/battery-fast-charge-modeling/blob/main/LICENSE)
 
 ## 快速检查 / Quick start
 
@@ -332,5 +332,5 @@ tests/                    回归与边界测试
 
 ## 许可证
 
-本项目采用 [PolyForm Noncommercial License 1.0.0](LICENSE)，允许非商业用途使用、修改和分发；商业授权需另行取得许可。
+本项目采用 [MIT License](LICENSE)，可自由使用、修改和分发，包括商业用途。
 
